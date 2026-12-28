@@ -48,7 +48,7 @@ impl Config {
     pub fn load_or_create(path: &Path) -> Self {
         if let Ok(raw) = std::fs::read_to_string(path) {
             match toml::from_str::<Config>(&raw) {
-                Ok(cfg) => return cfg,
+                Ok(cfg) => return cfg.sanitized(),
                 Err(e) => {
                     eprintln!("rustyclip: bad config, using defaults: {e}");
                 }
@@ -66,6 +66,25 @@ impl Config {
 
     pub fn hotkey(&self) -> Hotkey {
         parse_hotkey(&self.hotkey).unwrap_or_else(default_hotkey)
+    }
+
+    /// Clamp user-edited values to safe ranges so arithmetic elsewhere cannot
+    /// overflow and absurd limits cannot exhaust memory.
+    pub fn sanitized(mut self) -> Self {
+        self.max_items = self.max_items.clamp(1, 100_000);
+        self.max_age_days = self.max_age_days.min(36_500);
+        self.max_text_kb = self.max_text_kb.clamp(1, 65_536);
+        self.max_image_mb = self.max_image_mb.clamp(1, 4_096);
+        self.max_files = self.max_files.clamp(1, 100_000);
+        if parse_hotkey(&self.hotkey).is_none() {
+            self.hotkey = Config::default().hotkey;
+        }
+        self.language = if self.language.eq_ignore_ascii_case("en") {
+            "en".to_string()
+        } else {
+            "ru".to_string()
+        };
+        self
     }
 
     pub fn lang(&self) -> crate::i18n::Lang {
@@ -184,5 +203,34 @@ mod tests {
         let hk = parse_hotkey("Alt+F12").unwrap();
         assert_eq!(hk.vk, 0x7B);
         assert_eq!(hk.modifiers & MOD_ALT.0, MOD_ALT.0);
+    }
+
+    #[test]
+    fn sanitizes_out_of_range_values() {
+        let cfg = Config {
+            hotkey: "Definitely+Not+A+Hotkey".to_string(),
+            max_items: 0,
+            max_age_days: u64::MAX,
+            max_text_kb: usize::MAX,
+            max_image_mb: 0,
+            max_files: 0,
+            language: "EN".to_string(),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(cfg.max_items, 1);
+        assert_eq!(cfg.max_age_days, 36_500);
+        assert_eq!(cfg.max_text_kb, 65_536);
+        assert_eq!(cfg.max_image_mb, 1);
+        assert_eq!(cfg.max_files, 1);
+        assert_eq!(cfg.hotkey, "Ctrl+Shift+V");
+        assert_eq!(cfg.language, "en");
+
+        let unknown_lang = Config {
+            language: "de".to_string(),
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(unknown_lang.language, "ru");
     }
 }

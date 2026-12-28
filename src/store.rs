@@ -209,13 +209,15 @@ impl Core {
         };
 
         let now = now_ms();
-        if let Some(existing) = self.items.iter_mut().find(|i| i.hash == hash) {
-            existing.last_used_at = now;
+        if let Some(pos) = self.items.iter().position(|i| i.hash == hash) {
+            let id = self.items[pos].id;
+            // Persist first: if SQLite fails, the in-memory item stays untouched.
+            self.store.update_last_used(id, now, source_app.as_deref())?;
+            let item = &mut self.items[pos];
+            item.last_used_at = now;
             if source_app.is_some() {
-                existing.source_app = source_app;
+                item.source_app = source_app;
             }
-            self.store
-                .update_last_used(existing.id, now, existing.source_app.as_deref())?;
             self.sort_items();
             self.revision += 1;
             return Ok(());
@@ -271,7 +273,10 @@ impl Core {
         }
         self.items.push(item);
         self.sort_items();
-        self.prune(paths)?;
+        // The new capture is already persisted: a pruning failure must not hide it.
+        if let Err(e) = self.prune(paths) {
+            crate::platform::log_line(&format!("prune after capture failed: {e}"));
+        }
         self.revision += 1;
         Ok(())
     }
@@ -346,7 +351,8 @@ impl Core {
         let mut remove_ids: Vec<i64> = Vec::new();
 
         if self.config.max_age_days > 0 {
-            let cutoff = now - (self.config.max_age_days as i64) * 86_400_000;
+            let days = i64::try_from(self.config.max_age_days).unwrap_or(i64::MAX);
+            let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
             for item in &self.items {
                 if !item.pinned && item.last_used_at < cutoff {
                     remove_ids.push(item.id);
@@ -446,6 +452,79 @@ mod tests {
         let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].source_app.as_deref(), Some("second.exe"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn prune_failure_does_not_hide_new_capture() {
+        let paths = temp_paths("prune_fail");
+        let store = Store::open(&paths.db).unwrap();
+        let config = Config {
+            max_items: 1,
+            max_age_days: 0,
+            ..Config::default()
+        };
+        let mut core = Core::new(store, config, Vec::new());
+        core.store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER block_delete BEFORE DELETE ON items \
+                 BEGIN SELECT RAISE(FAIL, 'delete blocked'); END;",
+            )
+            .unwrap();
+        core.add_capture(text_capture("one"), &paths, None).unwrap();
+        let rev_before = core.revision;
+        let res = core.add_capture(text_capture("two"), &paths, None);
+        assert!(res.is_ok(), "capture must be saved even if prune fails: {res:?}");
+        assert!(core.revision > rev_before);
+        assert!(core
+            .items
+            .iter()
+            .any(|i| i.text.as_deref() == Some("two")));
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert!(reloaded.iter().any(|i| i.text.as_deref() == Some("two")));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn huge_max_age_days_does_not_overflow() {
+        let paths = temp_paths("age_overflow");
+        let store = Store::open(&paths.db).unwrap();
+        let config = Config {
+            max_age_days: u64::MAX,
+            ..Config::default()
+        };
+        let mut core = Core::new(store, config, Vec::new());
+        core.add_capture(text_capture("keep me"), &paths, None)
+            .unwrap();
+        assert_eq!(core.items.len(), 1);
+        assert_eq!(core.items[0].text.as_deref(), Some("keep me"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn dedup_db_failure_keeps_in_memory_item_unchanged() {
+        let paths = temp_paths("dedup_fail");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        core.add_capture(text_capture("same"), &paths, Some("first.exe".to_string()))
+            .unwrap();
+        let id = core.items[0].id;
+        core.store.update_last_used(id, 1, None).unwrap();
+        core.items[0].last_used_at = 1;
+        let rev = core.revision;
+
+        core.store.conn.execute_batch("DROP TABLE items").unwrap();
+        let res = core.add_capture(
+            text_capture("same"),
+            &paths,
+            Some("second.exe".to_string()),
+        );
+        assert!(res.is_err());
+        assert_eq!(core.items.len(), 1);
+        assert_eq!(core.items[0].last_used_at, 1);
+        assert_eq!(core.items[0].source_app.as_deref(), Some("first.exe"));
+        assert_eq!(core.revision, rev);
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

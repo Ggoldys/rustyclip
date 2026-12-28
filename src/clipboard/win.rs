@@ -139,24 +139,34 @@ unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
             let hglobal = HGLOBAL(handle.0);
             let ptr = GlobalLock(hglobal) as *const u16;
             if !ptr.is_null() {
-                let max_units = GlobalSize(hglobal) / 2;
+                let total_units = (GlobalSize(hglobal) / 2) as usize;
+                let max_text_bytes = cfg.max_text_kb.saturating_mul(1024);
+                // Limit the scan: a huge clipboard text must not be converted at all.
+                let hard_cap = max_text_bytes.saturating_add(1);
+                let scan_limit = total_units.min(hard_cap);
                 let mut len = 0usize;
-                while len < max_units {
+                while len < scan_limit {
                     if std::ptr::read_unaligned(ptr.add(len)) == 0 {
                         break;
                     }
                     len += 1;
                 }
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let text = if len > 0 && len < scan_limit {
+                    Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+                } else {
+                    None
+                };
                 let _ = GlobalUnlock(hglobal);
-                if !text.is_empty() && text.len() <= cfg.max_text_kb * 1024 {
-                    return Some(Captured {
-                        kind: ClipKind::Text,
-                        text: Some(text),
-                        png: None,
-                        thumb_png: None,
-                        files: Vec::new(),
-                    });
+                if let Some(text) = text {
+                    if text.len() <= max_text_bytes {
+                        return Some(Captured {
+                            kind: ClipKind::Text,
+                            text: Some(text),
+                            png: None,
+                            thumb_png: None,
+                            files: Vec::new(),
+                        });
+                    }
                 }
             }
         }
@@ -244,7 +254,11 @@ pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
         rmask = read_u32(bytes, 40)?;
         gmask = read_u32(bytes, 44)?;
         bmask = read_u32(bytes, 48)?;
-        amask = read_u32(bytes, 52).unwrap_or(0);
+        // BITMAPV2HEADER (52 bytes) has RGB masks only; the alpha mask
+        // (BITMAPV3HEADER, 56+ bytes) must not be read past a 52-byte header.
+        if header_size >= 56 {
+            amask = read_u32(bytes, 52).unwrap_or(0);
+        }
     } else if header_size == 40 && compression == BI_BITFIELDS {
         rmask = read_u32(bytes, 40)?;
         gmask = read_u32(bytes, 44)?;
@@ -534,6 +548,28 @@ mod tests {
     }
 
     #[test]
+    fn decodes_52_byte_header_without_reading_pixels_as_alpha_mask() {
+        let mut bytes = vec![0u8; 52];
+        bytes[0..4].copy_from_slice(&52u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&1i32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&32u16.to_le_bytes());
+        bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
+        bytes[40..44].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        let px: u32 = (200u32 << 24) | (30u32 << 16) | (20u32 << 8) | 10u32;
+        bytes.extend_from_slice(&px.to_le_bytes());
+
+        let img = decode_dib(&bytes).expect("decode 52-byte header");
+        assert_eq!(img.dimensions(), (1, 1));
+        // 52-byte headers have no alpha mask: alpha must be opaque even though
+        // the first pixel bytes would look like a mask value.
+        assert_eq!(*img.get_pixel(0, 0), Rgba([30, 20, 10, 255]));
+    }
+
+    #[test]
     fn extracts_scaled_channels() {
         assert_eq!(extract_channel(0xFF0000, 0x00FF0000), 255);
         assert_eq!(extract_channel(0x00FF00, 0x00FF0000), 0);
@@ -592,6 +628,18 @@ mod tests {
         let cap = read_clipboard(&cfg).expect("captured text");
         assert_eq!(cap.kind, ClipKind::Text);
         assert_eq!(cap.text.as_deref(), Some("roundtrip: привет, clipboard! ✓"));
+
+        let big_text = "a".repeat(4096);
+        let big_item = sample_item(ClipKind::Text, Some(&big_text), Vec::new());
+        set_clipboard(owner, &big_item, None, Lang::Ru).expect("set big text");
+        let small_cfg = Config {
+            max_text_kb: 1,
+            ..Config::default()
+        };
+        assert!(
+            read_clipboard(&small_cfg).is_none(),
+            "oversized text must be skipped"
+        );
 
         let img = RgbaImage::from_fn(5, 3, |x, y| {
             Rgba([
