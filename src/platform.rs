@@ -80,11 +80,10 @@ pub fn signal_existing_show() {
     }
 }
 
-fn report_spawn_failure(shared: &Arc<AppShared>, message: &str, error: &std::io::Error) {
+fn report_spawn_failure(message: &str, error: &std::io::Error) {
     let text = format!("{message}: {error}");
     log_line(&text);
     winutil::message_box_error("rustyclip", &text);
-    let _ = shared;
 }
 
 pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc::Receiver<()>) {
@@ -134,7 +133,7 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc:
                 .unwrap_or(Lang::Ru);
             lang.strings().err_spawn_capture
         };
-        report_spawn_failure(&shared_for_msg, msg, &e);
+        report_spawn_failure(msg, &e);
     }
 }
 
@@ -156,7 +155,7 @@ pub fn spawn_listener(shared: Arc<AppShared>) {
                 .unwrap_or(Lang::Ru);
             lang.strings().err_spawn_listener
         };
-        report_spawn_failure(&shared_for_msg, msg, &e);
+        report_spawn_failure(msg, &e);
     }
 }
 
@@ -220,6 +219,8 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
             log_line(&format!("AddClipboardFormatListener: {e}"));
         }
 
+        add_tray_icon(hwnd);
+
         let hk = cfg.hotkey();
         if let Err(e) = RegisterHotKey(
             Some(hwnd),
@@ -227,10 +228,14 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
             HOT_KEY_MODIFIERS(hk.modifiers | MOD_NOREPEAT.0),
             hk.vk,
         ) {
-            log_line(&format!("RegisterHotKey '{}' failed: {e}", cfg.hotkey));
+            let t = cfg.lang().strings();
+            let text = format!(
+                "{} ({}): {e}\n\n{}",
+                t.err_hotkey_register, cfg.hotkey, t.err_hotkey_hint
+            );
+            log_line(&text);
+            winutil::message_box_error("rustyclip", &text);
         }
-
-        add_tray_icon(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

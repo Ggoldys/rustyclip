@@ -223,15 +223,25 @@ impl Core {
 
         let mut image_file = None;
         let mut thumb_file = None;
+        let mut created_files: Vec<std::path::PathBuf> = Vec::new();
         if cap.kind == ClipKind::Image {
             let name = format!("{hash}.png");
             if let Some(png) = cap.png.as_deref() {
-                fs::write(paths.image_path(&name), png)
-                    .map_err(|e| format!("write image: {e}"))?;
+                let path = paths.image_path(&name);
+                if let Err(e) = fs::write(&path, png) {
+                    return Err(format!("write image: {e}"));
+                }
+                created_files.push(path);
             }
             if let Some(thumb) = cap.thumb_png.as_deref() {
-                fs::write(paths.thumb_path(&name), thumb)
-                    .map_err(|e| format!("write thumb: {e}"))?;
+                let path = paths.thumb_path(&name);
+                if let Err(e) = fs::write(&path, thumb) {
+                    for file in &created_files {
+                        crate::paths::remove_if_exists(file);
+                    }
+                    return Err(format!("write thumb: {e}"));
+                }
+                created_files.push(path);
             }
             image_file = Some(name.clone());
             thumb_file = Some(name);
@@ -250,7 +260,15 @@ impl Core {
             thumb_file,
             files: cap.files,
         };
-        item.id = self.store.insert_item(&item)?;
+        match self.store.insert_item(&item) {
+            Ok(id) => item.id = id,
+            Err(e) => {
+                for file in &created_files {
+                    crate::paths::remove_if_exists(file);
+                }
+                return Err(e);
+            }
+        }
         self.items.push(item);
         self.sort_items();
         self.prune(paths)?;
@@ -259,22 +277,40 @@ impl Core {
     }
 
     pub fn touch(&mut self, id: i64) {
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return;
+        };
         let now = now_ms();
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            item.last_used_at = now;
-            let _ = self.store.update_last_used(id, now, None);
-            self.sort_items();
-            self.revision += 1;
+        match self.store.update_last_used(id, now, None) {
+            Ok(()) => {
+                self.items[pos].last_used_at = now;
+                self.sort_items();
+                self.revision += 1;
+            }
+            Err(e) => {
+                crate::platform::log_line(&format!(
+                    "failed to update last_used_at for item {id}: {e}"
+                ));
+            }
         }
     }
 
     pub fn toggle_pin(&mut self, id: i64) {
-        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
-            item.pinned = !item.pinned;
-            let pinned = item.pinned;
-            let _ = self.store.update_pinned(id, pinned);
-            self.sort_items();
-            self.revision += 1;
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return;
+        };
+        let pinned = !self.items[pos].pinned;
+        match self.store.update_pinned(id, pinned) {
+            Ok(()) => {
+                self.items[pos].pinned = pinned;
+                self.sort_items();
+                self.revision += 1;
+            }
+            Err(e) => {
+                crate::platform::log_line(&format!(
+                    "failed to update pin state for item {id}: {e}"
+                ));
+            }
         }
     }
 
@@ -410,6 +446,49 @@ mod tests {
         let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].source_app.as_deref(), Some("second.exe"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn failed_touch_and_pin_updates_keep_in_memory_state() {
+        let paths = temp_paths("update_fail");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        core.add_capture(text_capture("item"), &paths, Some("a.exe".to_string()))
+            .unwrap();
+        let id = core.items[0].id;
+        core.store.update_last_used(id, 1, None).unwrap();
+        core.items[0].last_used_at = 1;
+        let rev = core.revision;
+
+        core.store.conn.execute_batch("DROP TABLE items").unwrap();
+        core.toggle_pin(id);
+        core.touch(id);
+
+        assert!(!core.items[0].pinned);
+        assert_eq!(core.items[0].last_used_at, 1);
+        assert_eq!(core.revision, rev);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn image_files_removed_when_db_insert_fails() {
+        let paths = temp_paths("image_cleanup");
+        let store = Store::open(&paths.db).unwrap();
+        store.conn.execute_batch("DROP TABLE items").unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        let cap = Captured {
+            kind: ClipKind::Image,
+            text: None,
+            png: Some(vec![1, 2, 3]),
+            thumb_png: Some(vec![4, 5]),
+            files: Vec::new(),
+        };
+        let res = core.add_capture(cap, &paths, None);
+        assert!(res.is_err());
+        assert!(core.items.is_empty());
+        assert_eq!(std::fs::read_dir(&paths.images).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&paths.thumbs).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

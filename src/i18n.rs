@@ -42,6 +42,8 @@ pub struct Strings {
     pub err_clipboard_prefix: &'static str,
     pub err_spawn_capture: &'static str,
     pub err_spawn_listener: &'static str,
+    pub err_hotkey_register: &'static str,
+    pub err_hotkey_hint: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -82,6 +84,8 @@ static RU: Strings = Strings {
     err_clipboard_prefix: "Ошибка буфера обмена",
     err_spawn_capture: "Не удалось запустить поток захвата буфера обмена — история не будет сохраняться",
     err_spawn_listener: "Не удалось запустить поток обработки буфера и горячей клавиши",
+    err_hotkey_register: "Не удалось зарегистрировать горячую клавишу",
+    err_hotkey_hint: "Возможно, она уже занята другой программой. Измените hotkey в config.toml и перезапустите rustyclip или открывайте историю через меню трея.",
 };
 
 static EN: Strings = Strings {
@@ -122,6 +126,8 @@ static EN: Strings = Strings {
     err_clipboard_prefix: "Clipboard error",
     err_spawn_capture: "Failed to start the clipboard capture worker - history will not be saved",
     err_spawn_listener: "Failed to start the clipboard and hotkey listener thread",
+    err_hotkey_register: "Failed to register the global hotkey",
+    err_hotkey_hint: "It may already be used by another app. Change hotkey in config.toml and restart rustyclip, or open the history from the tray menu.",
 };
 
 impl Lang {
@@ -277,8 +283,11 @@ mod tests {
     #[test]
     fn spawn_error_messages_are_localized() {
         for lang in [Lang::Ru, Lang::En] {
-            assert!(!lang.strings().err_spawn_capture.is_empty());
-            assert!(!lang.strings().err_spawn_listener.is_empty());
+            let t = lang.strings();
+            assert!(!t.err_spawn_capture.is_empty());
+            assert!(!t.err_spawn_listener.is_empty());
+            assert!(!t.err_hotkey_register.is_empty());
+            assert!(!t.err_hotkey_hint.is_empty());
         }
     }
 
