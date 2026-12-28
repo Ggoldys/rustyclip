@@ -49,15 +49,24 @@ entries, autostart and two interface languages.
 
 ## Quick start
 
-1. Download the latest `rustyclip.exe` from
-   [Releases](https://github.com/Ggoldys/rustyclip/releases/latest).
-2. Copy `rustyclip.exe` to a permanent folder, e.g.
-   `%LOCALAPPDATA%\Programs\rustyclip\`. Avoid running it from an archive or a
-   temporary folder.
-3. Run `rustyclip.exe`. If Windows SmartScreen warns (the exe is unsigned):
+Files in [Releases](https://github.com/Ggoldys/rustyclip/releases/latest):
+
+| File | Platform | Notes |
+| --- | --- | --- |
+| `rustyclip.exe` | Windows x64 | Standard 64-bit build (OpenGL) |
+| `rustyclip-x86.exe` | Windows x86 (32-bit) | For 32-bit Windows (OpenGL) |
+| `rustyclip-arm64.exe` | Windows on ARM (ARM64) | Uses DirectX 12 via wgpu; experimental, not yet tested on ARM hardware |
+
+SHA-256 checksums are attached as `SHA256SUMS.txt`.
+
+1. Download the matching exe from
+   [Releases](https://github.com/Ggoldys/rustyclip/releases/latest) and copy it
+   to a permanent folder, e.g. `%LOCALAPPDATA%\Programs\rustyclip\`. Avoid
+   running it from an archive or a temporary folder.
+2. Run the exe. If Windows SmartScreen warns (the exe is unsigned):
    “More info” → “Run anyway”.
-4. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
-5. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
+3. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
+4. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
    pick the language `[RU]` / `[EN]`.
 
 Notes:
@@ -151,20 +160,27 @@ is closed. The app sends no data over the network.
 
 Requirements:
 
-- Windows 10/11 x64;
-- Rust stable (tested with 1.101), toolchain `x86_64-pc-windows-msvc`;
+- Windows 10/11 (x64, x86 or ARM64);
+- Rust stable (tested with 1.101) with the required targets:
+  `rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc aarch64-pc-windows-msvc`;
 - Visual Studio Build Tools 2022 with the C++ Build Tools workload (MSVC and
-  Windows SDK for `link.exe`, `rc.exe` and building bundled SQLite).
+  Windows SDK for `link.exe`, `rc.exe` and building bundled SQLite); for ARM64
+  also the “MSVC v143 — C++ ARM64/ARM64EC build tools” component.
 
 ```powershell
-cargo build --release
+cargo build --release --locked --target x86_64-pc-windows-msvc   # Windows x64
+cargo build --release --locked --target i686-pc-windows-msvc     # Windows x86 (32-bit)
+cargo build --release --locked --target aarch64-pc-windows-msvc  # Windows on ARM
 ```
 
-Output: `target\release\rustyclip.exe` (~6 MB).
+Outputs: `target\<target>\release\rustyclip.exe`
+(x64 ≈ 6 MB, x86 ≈ 5.8 MB, ARM64 ≈ 9 MB).
 
+- x64 and x86 use `eframe/glow` (OpenGL); ARM64 builds with `eframe/wgpu`
+  (DirectX 12) — the renderer is selected per architecture in `Cargo.toml`.
 - Static CRT linking is enabled in `.cargo/config.toml`
-  (`-C target-feature=+crt-static`), so the exe does not depend on
-  `VCRUNTIME140.dll`.
+  (`-C target-feature=+crt-static`) for all three targets, so the exes do not
+  depend on `VCRUNTIME140.dll`.
 - `build.rs` (the `winresource` crate) embeds the icon `assets\icon.ico` and
   version metadata from `Cargo.toml`; `assets\icon.png` is used as the window
   icon.
@@ -235,7 +251,9 @@ text. Written: `CF_UNICODETEXT`, `CF_HDROP` (`DROPFILES` with wide paths),
 
 ## Limitations and known issues
 
-- Windows x64 only (Windows 10/11); there is no 32-bit build.
+- Windows 10/11: builds for x64, x86 (32-bit) and ARM64 are provided. The
+  ARM64 build uses DirectX 12 (`wgpu`) and has not been tested on real ARM
+  hardware yet.
 - Requires working OpenGL drivers (`eframe/glow`). It works on normal PCs with
   graphics drivers; in RDP or a VM with a basic display adapter the window may
   fail to create — the app exits and `rustyclip.log` contains `eframe failed`.

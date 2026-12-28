@@ -344,8 +344,13 @@ unsafe fn make_nid(hwnd: HWND, flags: NOTIFY_ICON_DATA_FLAGS, tip: &str) -> NOTI
             nid.hIcon = icon;
         }
     }
+    // NOTIFYICONDATAW is packed (1-byte alignment on x86), so writing the
+    // szTip field through a slice reference would be UB; use unaligned writes.
     let wide: Vec<u16> = tip.encode_utf16().take(127).collect();
-    nid.szTip[..wide.len()].copy_from_slice(&wide);
+    let dst = std::ptr::addr_of_mut!(nid.szTip) as *mut u16;
+    for (i, unit) in wide.into_iter().enumerate() {
+        std::ptr::write_unaligned(dst.add(i), unit);
+    }
     nid
 }
 

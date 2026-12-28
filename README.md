@@ -15,14 +15,22 @@ for `Win+V`.
 
 ## Download
 
-Grab the latest `rustyclip.exe` from
-[**Releases**](https://github.com/Ggoldys/rustyclip/releases/latest) — a single
-portable exe for Windows 10/11 x64 (no installer, no Visual C++ Redistributable
-needed).
+Get the latest binaries from
+[**Releases**](https://github.com/Ggoldys/rustyclip/releases/latest) — single
+portable exes for Windows 10/11 (no installer, no Visual C++ Redistributable
+needed):
+
+| File | Platform | Notes |
+| --- | --- | --- |
+| `rustyclip.exe` | Windows x64 | Standard 64-bit build (OpenGL) |
+| `rustyclip-x86.exe` | Windows x86 (32-bit) | For 32-bit Windows (OpenGL) |
+| `rustyclip-arm64.exe` | Windows on ARM (ARM64) | Uses DirectX 12 via wgpu; experimental, not yet tested on ARM hardware |
+
+SHA-256 checksums are attached as `SHA256SUMS.txt`.
 
 ## Quick start
 
-Put `rustyclip.exe` in a permanent folder, run it (SmartScreen: “More info” →
+Put the exe in a permanent folder, run it (SmartScreen: “More info” →
 “Run anyway”), and press `Ctrl+Shift+V`. Settings (autostart, language RU/EN)
 open from the gear icon in the window.
 
