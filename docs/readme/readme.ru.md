@@ -254,7 +254,7 @@ listener, поэтому изменение игнорируется слуша�
 [Apache License, Version 2.0](../../LICENSE-APACHE) или
 [MIT](../../LICENSE-MIT).
 
-Copyright (c) 2026 Ggoldys (https://github.com/Ggoldys)
+Copyright (c) 2026 [Ggoldys](https://github.com/Ggoldys)
 
 При распространении собранного exe с зависимостями необходимо также
 приложить уведомления третьих сторон (список зависимостей и тексты их

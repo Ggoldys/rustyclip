@@ -31,4 +31,4 @@ open from the gear icon in the window.
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
 
-Copyright (c) 2026 Ggoldys (https://github.com/Ggoldys)
+Copyright (c) 2026 [Ggoldys](https://github.com/Ggoldys)

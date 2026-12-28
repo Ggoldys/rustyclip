@@ -253,7 +253,7 @@ text. Written: `CF_UNICODETEXT`, `CF_HDROP` (`DROPFILES` with wide paths),
 Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
 the [MIT license](../../LICENSE-MIT) at your option.
 
-Copyright (c) 2026 Ggoldys (https://github.com/Ggoldys)
+Copyright (c) 2026 [Ggoldys](https://github.com/Ggoldys)
 
 When distributing a built exe, third-party notices must also accompany it
 (MIT/Apache dependencies, OFL fonts, Unicode-3.0, etc.).
