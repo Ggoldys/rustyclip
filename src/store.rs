@@ -285,19 +285,22 @@ impl Core {
     }
 
     fn remove_item(&mut self, id: i64, paths: &Paths) -> Result<(), String> {
-        if let Some(pos) = self.items.iter().position(|i| i.id == id) {
-            let item = self.items.remove(pos);
-            if item.kind == ClipKind::Image {
-                if let Some(name) = item.image_file.as_deref() {
-                    crate::paths::remove_if_exists(&paths.image_path(name));
-                }
-                if let Some(name) = item.thumb_file.as_deref() {
-                    crate::paths::remove_if_exists(&paths.thumb_path(name));
-                }
+        let Some(pos) = self.items.iter().position(|i| i.id == id) else {
+            return Ok(());
+        };
+        // Delete the DB row first: if it fails, the in-memory list and the image
+        // files stay consistent with the database (no orphaned cleanup).
+        self.store.delete_item(id)?;
+        let item = self.items.remove(pos);
+        if item.kind == ClipKind::Image {
+            if let Some(name) = item.image_file.as_deref() {
+                crate::paths::remove_if_exists(&paths.image_path(name));
             }
-            self.store.delete_item(id)?;
-            self.revision += 1;
+            if let Some(name) = item.thumb_file.as_deref() {
+                crate::paths::remove_if_exists(&paths.thumb_path(name));
+            }
         }
+        self.revision += 1;
         Ok(())
     }
 
@@ -407,6 +410,35 @@ mod tests {
         let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].source_app.as_deref(), Some("second.exe"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn delete_removes_db_row_and_image_files() {
+        let paths = temp_paths("delete");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        let cap = Captured {
+            kind: ClipKind::Image,
+            text: None,
+            png: Some(vec![1, 2, 3]),
+            thumb_png: Some(vec![4, 5]),
+            files: Vec::new(),
+        };
+        core.add_capture(cap, &paths, Some("app.exe".to_string())).unwrap();
+        assert_eq!(core.items.len(), 1);
+        let item = core.items[0].clone();
+        let image_path = paths.image_path(item.image_file.as_deref().unwrap());
+        let thumb_path = paths.thumb_path(item.thumb_file.as_deref().unwrap());
+        assert!(image_path.exists());
+        assert!(thumb_path.exists());
+
+        core.delete(item.id, &paths);
+        assert!(core.items.is_empty());
+        assert!(!image_path.exists());
+        assert!(!thumb_path.exists());
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert!(reloaded.is_empty());
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

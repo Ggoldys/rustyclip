@@ -80,8 +80,16 @@ pub fn signal_existing_show() {
     }
 }
 
+fn report_spawn_failure(shared: &Arc<AppShared>, message: &str, error: &std::io::Error) {
+    let text = format!("{message}: {error}");
+    log_line(&text);
+    winutil::message_box_error("rustyclip", &text);
+    let _ = shared;
+}
+
 pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc::Receiver<()>) {
-    std::thread::Builder::new()
+    let shared_for_msg = shared.clone();
+    let spawned = std::thread::Builder::new()
         .name("rustyclip-capture".to_string())
         .spawn(move || {
             while capture_rx.recv().is_ok() {
@@ -116,19 +124,40 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc:
                     }
                 }
             }
-        })
-        .ok();
+        });
+    if let Err(e) = spawned {
+        let msg = {
+            let lang = shared_for_msg
+                .core
+                .lock()
+                .map(|core| core.config.lang())
+                .unwrap_or(Lang::Ru);
+            lang.strings().err_spawn_capture
+        };
+        report_spawn_failure(&shared_for_msg, msg, &e);
+    }
 }
 
 pub fn spawn_listener(shared: Arc<AppShared>) {
-    std::thread::Builder::new()
+    let shared_for_msg = shared.clone();
+    let spawned = std::thread::Builder::new()
         .name("rustyclip-listener".to_string())
         .spawn(move || {
             if let Err(e) = run_listener(shared) {
                 log_line(&format!("listener failed: {e}"));
             }
-        })
-        .ok();
+        });
+    if let Err(e) = spawned {
+        let msg = {
+            let lang = shared_for_msg
+                .core
+                .lock()
+                .map(|core| core.config.lang())
+                .unwrap_or(Lang::Ru);
+            lang.strings().err_spawn_listener
+        };
+        report_spawn_failure(&shared_for_msg, msg, &e);
+    }
 }
 
 fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {

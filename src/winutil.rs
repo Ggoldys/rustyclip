@@ -9,9 +9,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_PAINT,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_TOPMOST, MB_ICONERROR, MB_OK,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_PAINT,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -141,20 +141,38 @@ pub fn hide_ui_window(hwnd: HWND) {
     }
 }
 
+pub fn message_box_error(title: &str, message: &str) {
+    let title_w = to_wide(title);
+    let message_w = to_wide(message);
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(message_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 pub fn nudge_paint_later(hwnd: HWND) {
     let raw = hwnd_raw(hwnd);
     if raw == 0 {
         return;
     }
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        unsafe {
-            // A hidden window never receives the redraw that eframe schedules for
-            // pending repaint timers, which leaves its event loop spinning at 100%
-            // CPU. One paint message delivers that redraw and lets the loop sleep.
-            let _ = PostMessageW(Some(hwnd_from_raw(raw)), WM_PAINT, WPARAM(0), LPARAM(0));
-        }
-    });
+    let spawned = std::thread::Builder::new()
+        .name("rustyclip-paint-nudge".to_string())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            unsafe {
+                // A hidden window never receives the redraw that eframe schedules for
+                // pending repaint timers, which leaves its event loop spinning at 100%
+                // CPU. One paint message delivers that redraw and lets the loop sleep.
+                let _ = PostMessageW(Some(hwnd_from_raw(raw)), WM_PAINT, WPARAM(0), LPARAM(0));
+            }
+        });
+    if let Err(e) = spawned {
+        crate::platform::log_line(&format!("failed to start paint nudge thread: {e}"));
+    }
 }
 
 pub fn show_parked_window(hwnd: HWND) {

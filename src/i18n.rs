@@ -40,6 +40,8 @@ pub struct Strings {
     pub err_image_unavailable: &'static str,
     pub err_image_write: &'static str,
     pub err_clipboard_prefix: &'static str,
+    pub err_spawn_capture: &'static str,
+    pub err_spawn_listener: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -78,6 +80,8 @@ static RU: Strings = Strings {
     err_image_unavailable: "Файл изображения недоступен",
     err_image_write: "не удалось записать картинку",
     err_clipboard_prefix: "Ошибка буфера обмена",
+    err_spawn_capture: "Не удалось запустить поток захвата буфера обмена — история не будет сохраняться",
+    err_spawn_listener: "Не удалось запустить поток обработки буфера и горячей клавиши",
 };
 
 static EN: Strings = Strings {
@@ -116,6 +120,8 @@ static EN: Strings = Strings {
     err_image_unavailable: "Image file is unavailable",
     err_image_write: "failed to write the image",
     err_clipboard_prefix: "Clipboard error",
+    err_spawn_capture: "Failed to start the clipboard capture worker - history will not be saved",
+    err_spawn_listener: "Failed to start the clipboard and hotkey listener thread",
 };
 
 impl Lang {
