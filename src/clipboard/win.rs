@@ -1,0 +1,626 @@
+﻿use std::thread::sleep;
+use std::time::Duration;
+
+use image::codecs::png::PngEncoder;
+use image::{ImageEncoder, Rgba, RgbaImage};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+use crate::config::Config;
+use crate::history::{ClipItem, ClipKind, Captured};
+use crate::i18n::Lang;
+
+const OPEN_RETRIES: u32 = 15;
+const THUMB_MAX_W: u32 = 320;
+const THUMB_MAX_H: u32 = 240;
+
+fn open_clipboard_retry(hwnd: Option<HWND>) -> bool {
+    for _ in 0..OPEN_RETRIES {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return true;
+        }
+        sleep(Duration::from_millis(8));
+    }
+    false
+}
+
+fn is_format_available(fmt: u32) -> bool {
+    unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
+}
+
+fn register_format(name: PCWSTR) -> u32 {
+    unsafe { RegisterClipboardFormatW(name) }
+}
+
+pub fn read_clipboard(cfg: &Config) -> Option<Captured> {
+    if !open_clipboard_retry(None) {
+        return None;
+    }
+    let result = unsafe { read_clipboard_locked(cfg) };
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
+    let exclude_fmt = register_format(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
+    if exclude_fmt != 0 && is_format_available(exclude_fmt) {
+        return None;
+    }
+    let history_fmt = register_format(windows::core::w!("CanIncludeInClipboardHistory"));
+    if history_fmt != 0 && is_format_available(history_fmt) {
+        if let Ok(handle) = GetClipboardData(history_fmt) {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u32;
+            if !ptr.is_null() {
+                let value = std::ptr::read_unaligned(ptr);
+                let _ = GlobalUnlock(hglobal);
+                if value == 0 {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let max_image_bytes = cfg.max_image_mb.saturating_mul(1024 * 1024).max(1024 * 1024);
+
+    if is_format_available(CF_HDROP.0 as u32) {
+        if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            if count > 0 {
+                let mut files = Vec::new();
+                for i in 0..count.min(cfg.max_files as u32) {
+                    let len = DragQueryFileW(hdrop, i, None) as usize;
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; len + 1];
+                    let n = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if n > 0 {
+                        files.push(String::from_utf16_lossy(&buf[..n as usize]));
+                    }
+                }
+                if !files.is_empty() {
+                    return Some(Captured {
+                        kind: ClipKind::Files,
+                        text: None,
+                        png: None,
+                        thumb_png: None,
+                        files,
+                    });
+                }
+            }
+        }
+    }
+
+    let image_format = if is_format_available(CF_DIBV5.0 as u32) {
+        CF_DIBV5.0 as u32
+    } else if is_format_available(CF_DIB.0 as u32) {
+        CF_DIB.0 as u32
+    } else {
+        0
+    };
+    if image_format != 0 {
+        if let Ok(handle) = GetClipboardData(image_format) {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal);
+            if !ptr.is_null() {
+                let size = GlobalSize(hglobal);
+                if size > 0 && size <= max_image_bytes {
+                    let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+                    let _ = GlobalUnlock(hglobal);
+                    if let Some(rgba) = decode_dib(&bytes) {
+                        if let Some((png, thumb)) = encode_pngs(&rgba, max_image_bytes) {
+                            return Some(Captured {
+                                kind: ClipKind::Image,
+                                text: None,
+                                png: Some(png),
+                                thumb_png: Some(thumb),
+                                files: Vec::new(),
+                            });
+                        }
+                    }
+                } else {
+                    let _ = GlobalUnlock(hglobal);
+                }
+            }
+        }
+    }
+
+    if is_format_available(CF_UNICODETEXT.0 as u32) {
+        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT.0 as u32) {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if !ptr.is_null() {
+                let max_units = GlobalSize(hglobal) / 2;
+                let mut len = 0usize;
+                while len < max_units {
+                    if std::ptr::read_unaligned(ptr.add(len)) == 0 {
+                        break;
+                    }
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(hglobal);
+                if !text.is_empty() && text.len() <= cfg.max_text_kb * 1024 {
+                    return Some(Captured {
+                        kind: ClipKind::Text,
+                        text: Some(text),
+                        png: None,
+                        thumb_png: None,
+                        files: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn encode_pngs(rgba: &RgbaImage, max_png_bytes: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let png = encode_png(rgba)?;
+    if png.len() > max_png_bytes {
+        return None;
+    }
+    let thumb_img = if rgba.width() <= THUMB_MAX_W && rgba.height() <= THUMB_MAX_H {
+        rgba.clone()
+    } else {
+        image::imageops::thumbnail(rgba, THUMB_MAX_W, THUMB_MAX_H)
+    };
+    let thumb = encode_png(&thumb_img)?;
+    Some((png, thumb))
+}
+
+fn encode_png(img: &RgbaImage) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    let encoder = PngEncoder::new(&mut buf);
+    encoder
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(buf)
+}
+
+fn read_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_i32(b: &[u8], off: usize) -> Option<i32> {
+    read_u32(b, off).map(|v| v as i32)
+}
+
+fn extract_channel(px: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let bits = (mask >> shift).count_ones();
+    let max = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
+    let value = (px & mask) >> shift;
+    if bits == 8 {
+        value as u8
+    } else {
+        ((value as u64 * 255 + (max as u64) / 2) / max as u64) as u8
+    }
+}
+
+pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
+    let header_size = read_u32(bytes, 0)? as usize;
+    if header_size < 40 || bytes.len() < header_size {
+        return None;
+    }
+    let width = read_i32(bytes, 4)?;
+    let height_raw = read_i32(bytes, 8)?;
+    if width <= 0 || height_raw == 0 || width > 20_000 || height_raw.unsigned_abs() > 20_000 {
+        return None;
+    }
+    let top_down = height_raw < 0;
+    let height = height_raw.unsigned_abs();
+    let bpp = read_u16(bytes, 14)?;
+    let compression = read_u32(bytes, 16)?;
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
+    let mut rmask = 0u32;
+    let mut gmask = 0u32;
+    let mut bmask = 0u32;
+    let mut amask = 0u32;
+    let mut data_offset = header_size;
+
+    if header_size >= 52 {
+        rmask = read_u32(bytes, 40)?;
+        gmask = read_u32(bytes, 44)?;
+        bmask = read_u32(bytes, 48)?;
+        amask = read_u32(bytes, 52).unwrap_or(0);
+    } else if header_size == 40 && compression == BI_BITFIELDS {
+        rmask = read_u32(bytes, 40)?;
+        gmask = read_u32(bytes, 44)?;
+        bmask = read_u32(bytes, 48)?;
+        data_offset = 52;
+    }
+
+    let stride = (width as usize * bpp as usize).div_ceil(32) * 4;
+    let data = bytes.get(data_offset..)?;
+    if data.len() < stride.checked_mul(height as usize)? {
+        return None;
+    }
+
+    let mut img = RgbaImage::new(width as u32, height);
+    for y in 0..height as usize {
+        let src_row = if top_down { y } else { height as usize - 1 - y };
+        let row = &data[src_row * stride..src_row * stride + stride];
+        for x in 0..width as usize {
+            let (r, g, b, a) = match (bpp, compression) {
+                (32, c) if c == BI_RGB || c == BI_BITFIELDS => {
+                    let px = read_u32(row, x * 4)?;
+                    let use_masks = c == BI_BITFIELDS || (rmask | gmask | bmask) != 0;
+                    let (r, g, b) = if use_masks {
+                        (
+                            extract_channel(px, rmask),
+                            extract_channel(px, gmask),
+                            extract_channel(px, bmask),
+                        )
+                    } else {
+                        (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
+                    };
+                    let a = if amask != 0 { extract_channel(px, amask) } else { 255 };
+                    (r, g, b, a)
+                }
+                (24, c) if c == BI_RGB => {
+                    let off = x * 3;
+                    (row[off + 2], row[off + 1], row[off], 255)
+                }
+                (16, c) if c == BI_BITFIELDS => {
+                    let px = read_u16(row, x * 2)? as u32;
+                    let a = if amask != 0 { extract_channel(px, amask) } else { 255 };
+                    (
+                        extract_channel(px, rmask),
+                        extract_channel(px, gmask),
+                        extract_channel(px, bmask),
+                        a,
+                    )
+                }
+                _ => return None,
+            };
+            img.put_pixel(x as u32, y as u32, Rgba([r, g, b, a]));
+        }
+    }
+    Some(img)
+}
+
+unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("GlobalAlloc: {e}"))?;
+    let ptr = GlobalLock(hglobal);
+    if ptr.is_null() {
+        let _ = GlobalFree(Some(hglobal));
+        return Err("GlobalLock failed".to_string());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    let _ = GlobalUnlock(hglobal);
+    Ok(hglobal)
+}
+
+unsafe fn set_format(fmt: u32, bytes: &[u8]) -> Result<(), String> {
+    let hglobal = alloc_global_bytes(bytes)?;
+    match SetClipboardData(fmt, Some(HANDLE(hglobal.0))) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let _ = GlobalFree(Some(hglobal));
+            Err(format!("SetClipboardData({fmt}): {e}"))
+        }
+    }
+}
+
+fn set_unicode_text(text: &str) -> Result<(), String> {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+    unsafe { set_format(CF_UNICODETEXT.0 as u32, bytes) }
+}
+
+fn set_hdrop(files: &[String]) -> Result<(), String> {
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for file in files {
+        wide.extend(file.encode_utf16());
+        wide.push(0);
+    }
+    wide.push(0);
+    let df = DropFiles {
+        p_files: 20,
+        pt_x: 0,
+        pt_y: 0,
+        f_nc: 0,
+        f_wide: 1,
+    };
+    let mut bytes = Vec::with_capacity(20 + wide.len() * 2);
+    let header = unsafe { std::slice::from_raw_parts(&df as *const DropFiles as *const u8, 20) };
+    bytes.extend_from_slice(header);
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    unsafe { set_format(CF_HDROP.0 as u32, &bytes) }
+}
+
+fn build_dib_formats(img: &RgbaImage) -> (Vec<u8>, Vec<u8>) {
+    let (w, h) = (img.width(), img.height());
+    let size_image = w.saturating_mul(h).saturating_mul(4);
+
+    let mut pixels = Vec::with_capacity(size_image as usize);
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let p = img.get_pixel(x, y);
+            pixels.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+
+    let mut v5 = Vec::with_capacity(124 + pixels.len());
+    v5.extend_from_slice(&124u32.to_le_bytes());
+    v5.extend_from_slice(&(w as i32).to_le_bytes());
+    v5.extend_from_slice(&(h as i32).to_le_bytes());
+    v5.extend_from_slice(&1u16.to_le_bytes());
+    v5.extend_from_slice(&32u16.to_le_bytes());
+    v5.extend_from_slice(&3u32.to_le_bytes());
+    v5.extend_from_slice(&size_image.to_le_bytes());
+    v5.extend_from_slice(&[0u8; 16]);
+    v5.extend_from_slice(&0x00FF0000u32.to_le_bytes());
+    v5.extend_from_slice(&0x0000FF00u32.to_le_bytes());
+    v5.extend_from_slice(&0x000000FFu32.to_le_bytes());
+    v5.extend_from_slice(&0xFF000000u32.to_le_bytes());
+    v5.extend_from_slice(&0x73524742u32.to_le_bytes());
+    v5.resize(124, 0);
+    v5.extend_from_slice(&pixels);
+
+    let mut dib = Vec::with_capacity(40 + pixels.len());
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(w as i32).to_le_bytes());
+    dib.extend_from_slice(&(h as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&size_image.to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]);
+    dib.extend_from_slice(&pixels);
+    (v5, dib)
+}
+
+fn set_dib_image(png: &[u8], lang: Lang) -> Result<(), String> {
+    let t = lang.strings();
+    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?
+        .to_rgba8();
+    let (v5, dib) = build_dib_formats(&img);
+
+    let mut ok_any = false;
+    let mut last_err = String::new();
+    for (fmt, data) in [
+        (CF_DIBV5.0 as u32, &v5),
+        (CF_DIB.0 as u32, &dib),
+    ] {
+        match unsafe { set_format(fmt, data) } {
+            Ok(()) => ok_any = true,
+            Err(e) => last_err = e,
+        }
+    }
+    let png_fmt = register_format(windows::core::w!("PNG"));
+    if png_fmt != 0 {
+        match unsafe { set_format(png_fmt, png) } {
+            Ok(()) => ok_any = true,
+            Err(e) => last_err = e,
+        }
+    }
+    if ok_any {
+        Ok(())
+    } else {
+        Err(if last_err.is_empty() {
+            t.err_image_write.to_string()
+        } else {
+            last_err
+        })
+    }
+}
+
+pub fn set_clipboard(
+    owner: HWND,
+    item: &ClipItem,
+    image_png: Option<&[u8]>,
+    lang: Lang,
+) -> Result<(), String> {
+    let t = lang.strings();
+    if !open_clipboard_retry(Some(owner)) {
+        return Err(t.err_clipboard_busy.to_string());
+    }
+    let result = (|| -> Result<(), String> {
+        unsafe { EmptyClipboard() }
+            .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?;
+        match item.kind {
+            ClipKind::Text => {
+                let text = item.text.as_deref().unwrap_or("");
+                if text.is_empty() {
+                    return Err(t.err_empty_text.to_string());
+                }
+                set_unicode_text(text)
+            }
+            ClipKind::Files => {
+                if item.files.is_empty() {
+                    return Err(t.err_empty_files.to_string());
+                }
+                set_hdrop(&item.files)
+            }
+            ClipKind::Image => {
+                let png = image_png.ok_or_else(|| t.err_image_unavailable.to_string())?;
+                set_dib_image(png, lang)
+            }
+        }
+    })();
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn v5_header(w: i32, h: i32, bpp: u16, compression: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 124];
+        bytes[0..4].copy_from_slice(&124u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&w.to_le_bytes());
+        bytes[8..12].copy_from_slice(&h.to_le_bytes());
+        bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&bpp.to_le_bytes());
+        bytes[16..20].copy_from_slice(&compression.to_le_bytes());
+        bytes[40..44].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        bytes[48..52].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        bytes[52..56].copy_from_slice(&0xFF000000u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn decodes_32bit_top_down_with_alpha() {
+        let mut bytes = v5_header(2, -1, 32, 3);
+        let px0: u32 = (255u32 << 24) | (30u32 << 16) | (20u32 << 8) | 10u32;
+        let px1: u32 = (200u32 << 24) | (40u32 << 16) | (50u32 << 8) | 60u32;
+        bytes.extend_from_slice(&px0.to_le_bytes());
+        bytes.extend_from_slice(&px1.to_le_bytes());
+        let img = decode_dib(&bytes).expect("decode");
+        assert_eq!(img.dimensions(), (2, 1));
+        assert_eq!(*img.get_pixel(0, 0), Rgba([30, 20, 10, 255]));
+        assert_eq!(*img.get_pixel(1, 0), Rgba([40, 50, 60, 200]));
+    }
+
+    #[test]
+    fn decodes_24bit_bottom_up() {
+        let mut header = vec![0u8; 40];
+        header[0..4].copy_from_slice(&40u32.to_le_bytes());
+        header[4..8].copy_from_slice(&1i32.to_le_bytes());
+        header[8..12].copy_from_slice(&2i32.to_le_bytes());
+        header[12..14].copy_from_slice(&1u16.to_le_bytes());
+        header[14..16].copy_from_slice(&24u16.to_le_bytes());
+        header[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let mut bytes = header;
+        bytes.extend_from_slice(&[1, 2, 3, 0]);
+        bytes.extend_from_slice(&[4, 5, 6, 0]);
+        let img = decode_dib(&bytes).expect("decode");
+        assert_eq!(img.dimensions(), (1, 2));
+        assert_eq!(*img.get_pixel(0, 0), Rgba([6, 5, 4, 255]));
+        assert_eq!(*img.get_pixel(0, 1), Rgba([3, 2, 1, 255]));
+    }
+
+    #[test]
+    fn rejects_truncated_dib() {
+        let bytes = v5_header(4, 4, 32, 3);
+        assert!(decode_dib(&bytes).is_none());
+    }
+
+    #[test]
+    fn extracts_scaled_channels() {
+        assert_eq!(extract_channel(0xFF0000, 0x00FF0000), 255);
+        assert_eq!(extract_channel(0x00FF00, 0x00FF0000), 0);
+        assert_eq!(extract_channel(0b11111 << 10, 0b11111 << 10), 255);
+        assert_eq!(extract_channel(0b10000 << 10, 0b11111 << 10), 132);
+    }
+
+    #[test]
+    fn dib_formats_roundtrip() {
+        let mut img = RgbaImage::new(3, 2);
+        img.put_pixel(0, 0, Rgba([255, 0, 0, 255]));
+        img.put_pixel(1, 0, Rgba([0, 255, 0, 128]));
+        img.put_pixel(2, 0, Rgba([0, 0, 255, 255]));
+        img.put_pixel(0, 1, Rgba([10, 20, 30, 40]));
+        img.put_pixel(1, 1, Rgba([200, 150, 100, 255]));
+        img.put_pixel(2, 1, Rgba([255, 255, 255, 0]));
+
+        let (v5, dib) = build_dib_formats(&img);
+        let decoded_v5 = decode_dib(&v5).expect("v5 decode");
+        assert_eq!(decoded_v5.dimensions(), img.dimensions());
+        assert_eq!(decoded_v5.as_raw(), img.as_raw());
+
+        let decoded_dib = decode_dib(&dib).expect("dib decode");
+        assert_eq!(decoded_dib.dimensions(), img.dimensions());
+        for (x, y) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
+            let a = img.get_pixel(x, y);
+            let b = decoded_dib.get_pixel(x, y);
+            assert_eq!([a[0], a[1], a[2]], [b[0], b[1], b[2]]);
+        }
+    }
+
+    fn sample_item(kind: ClipKind, text: Option<&str>, files: Vec<String>) -> ClipItem {
+        ClipItem {
+            id: 1,
+            kind,
+            hash: String::new(),
+            created_at: 0,
+            last_used_at: 0,
+            pinned: false,
+            source_app: None,
+            text: text.map(Arc::from),
+            image_file: None,
+            thumb_file: None,
+            files,
+        }
+    }
+
+    #[test]
+    #[ignore = "modifies the real Windows clipboard"]
+    fn clipboard_roundtrip_text_image_files() {
+        let cfg = Config::default();
+        let owner = HWND::default();
+
+        let text_item = sample_item(ClipKind::Text, Some("roundtrip: привет, clipboard! ✓"), Vec::new());
+        set_clipboard(owner, &text_item, None, Lang::Ru).expect("set text");
+        let cap = read_clipboard(&cfg).expect("captured text");
+        assert_eq!(cap.kind, ClipKind::Text);
+        assert_eq!(cap.text.as_deref(), Some("roundtrip: привет, clipboard! ✓"));
+
+        let img = RgbaImage::from_fn(5, 3, |x, y| {
+            Rgba([
+                (x * 50) as u8,
+                (y * 90) as u8,
+                180,
+                if (x + y) % 2 == 0 { 255 } else { 128 },
+            ])
+        });
+        let png = encode_png(&img).expect("encode png");
+        let img_item = sample_item(ClipKind::Image, None, Vec::new());
+        set_clipboard(owner, &img_item, Some(&png), Lang::Ru).expect("set image");
+        let cap = read_clipboard(&cfg).expect("captured image");
+        assert_eq!(cap.kind, ClipKind::Image);
+        let decoded = image::load_from_memory(&cap.png.expect("png bytes"))
+            .expect("load png")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), img.dimensions());
+        assert_eq!(decoded.as_raw(), img.as_raw());
+        assert!(cap.thumb_png.is_some());
+
+        let files = vec![
+            "C:\\temp\\a b.txt".to_string(),
+            "D:\\папка\\файл.bin".to_string(),
+        ];
+        let files_item = sample_item(ClipKind::Files, None, files.clone());
+        set_clipboard(owner, &files_item, None, Lang::Ru).expect("set files");
+        let cap = read_clipboard(&cfg).expect("captured files");
+        assert_eq!(cap.kind, ClipKind::Files);
+        assert_eq!(cap.files, files);
+    }
+}

@@ -1,0 +1,257 @@
+﻿# rustyclip
+
+A clipboard history manager for Windows, written in Rust.
+A faster replacement for `Win+V`: an instant compact window next to the cursor,
+search across the whole history, inline image previews, copied files, pinned
+entries, autostart and two interface languages.
+
+> Русская версия: [readme.ru.md](readme.ru.md)
+
+![rustyclip demo](demo.gif)
+
+## Features
+
+- **Text, images and files.** Unlike `Win+V`, it also keeps files copied in
+  File Explorer (`CF_HDROP`). When pasting, it puts `CF_DIBV5`, `CF_DIB` and
+  `PNG` on the clipboard at once, so images paste correctly into Paint, Word,
+  browsers and messengers.
+- **Inline previews:** image thumbnails (320×240), the first line of text, the
+  file name; long lines are ellipsized to the actual window width.
+- **Instant opening.** A compact vertical window (420×500) is created hidden at
+  startup and appears in tens of milliseconds via a global hotkey next to the
+  cursor (where you are about to paste), not in the middle of the screen; it
+  flips back inside the work area near screen edges.
+- **Search across all history** (multiple words, substring) and filters:
+  All / Text / Images / Files / Pinned.
+- **Keyboard and mouse.** `↑`/`↓` — select, `Enter` — paste into the previously
+  active window, `Ctrl+P` — pin/unpin, `Ctrl+Del` — delete, `Esc` — close (in
+  settings — go back). Clicking an entry pastes it; the `•••` button in the
+  top-right corner of a row or a right click opens the menu: “Paste”,
+  “Copy to clipboard” (put the entry back on the clipboard without pasting),
+  “Pin/Unpin”, “Delete”.
+- **Settings** open from the gear icon `⚙` in the top-right corner of the
+  window: a “Start with Windows” checkbox and a language switch `[RU] [EN]`.
+  The language changes immediately (tabs, menus, entry types, time, errors,
+  tray menu) and is saved to `config.toml`.
+- **Tray.** Open history, pause/resume capture, autostart, open `config.toml`,
+  quit. Left click shows/hides the history. Tooltip and menu are localized.
+- **Privacy.** Honors the `ExcludeClipboardContentFromMonitorProcessing` and
+  `CanIncludeInClipboardHistory` clipboard markers; there is an excluded process
+  list (`excluded_processes`). The app never talks to the network.
+- **Storage.** SQLite (`%APPDATA%\rustyclip\history.db`), images as PNG files
+  in `images/` and thumbnails in `thumbs/`. Deduplication by SHA-256, automatic
+  pruning by count and age (pinned entries are never pruned).
+- **Single instance.** Launching it again shows the running instance's window
+  and exits.
+- **One portable exe.** The release build links the CRT statically (no Visual
+  C++ Redistributable needed) and embeds the icon and version info.
+  Requirements: Windows 10/11 x64 and working OpenGL drivers.
+
+## Quick start
+
+1. Copy `rustyclip.exe` to a permanent folder, e.g.
+   `%LOCALAPPDATA%\Programs\rustyclip\`. Avoid running it from an archive or a
+   temporary folder.
+2. Run `rustyclip.exe`. If Windows SmartScreen warns (the exe is unsigned):
+   “More info” → “Run anyway”.
+3. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
+4. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
+   pick the language `[RU]` / `[EN]`.
+
+Notes:
+
+- Autostart writes the exe path to
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (value `rustyclip`). If
+  you later move the exe, untick and tick the checkbox again (or remove the
+  stale value).
+- Settings and history live in `%APPDATA%\rustyclip` and are not copied with
+  the exe. To keep the same settings on another PC, copy `config.toml` there.
+- Administrator rights are not required.
+
+## Controls
+
+| Action | Key / mouse |
+| --- | --- |
+| Open / hide history | `Ctrl+Shift+V` (configurable in `config.toml`), left click on the tray icon |
+| Select an entry | `↑` / `↓`, mouse hover |
+| Paste into the previous window | `Enter` or click the entry |
+| Copy to clipboard without pasting | row menu `•••` / right click → “Copy to clipboard” |
+| Pin / unpin | `Ctrl+P` or the entry menu |
+| Delete an entry | `Ctrl+Del` or the entry menu |
+| Close the window | `Esc`, click outside the window, press the hotkey again |
+| Settings | gear `⚙` in the header; `Esc` goes back |
+| Search | type into the “Search history…” field |
+| Filters | click the All / Text / Images / Files / Pinned tabs |
+
+## Settings (`config.toml`)
+
+`%APPDATA%\rustyclip\config.toml` is created on first launch:
+
+```toml
+hotkey = "Ctrl+Shift+V"          # Ctrl/Alt/Shift/Win + key, F1..F24, etc.
+max_items = 500                  # limit of unpinned entries
+max_age_days = 30                # 0 — never prune by age
+max_text_kb = 1024               # skip text larger than this
+max_image_mb = 20                # skip images larger than this
+max_files = 200                  # max paths in one copied file set
+excluded_processes = ["keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe", "dashlane.exe"]
+start_paused = false
+language = "ru"                  # "ru" or "en"
+```
+
+- The language can be switched immediately from the settings panel (or by
+  editing `language` and restarting).
+- Other changes (`hotkey`, limits, `excluded_processes`, `start_paused`) take
+  effect after a restart: tray menu → “Quit”, then launch again.
+- `hotkey` format: modifiers `Ctrl`, `Alt`, `Shift`, `Win` plus a key from
+  `A-Z`, `0-9`, `F1-F24`, `Space`, `Tab`, `Enter`, `Insert`, `Delete`, `Home`,
+  `End`, `PageUp`, `PageDown`, arrow keys. At least one modifier is required.
+  Examples: `Alt+V`, `Ctrl+Shift+V`, `Win+Shift+V`.
+- If the hotkey is already taken by another program, registration fails — the
+  error goes to `%APPDATA%\rustyclip\rustyclip.log` and the app stays
+  accessible from the tray (“Open history”).
+- Items larger than the limits (`max_text_kb`, `max_image_mb`) are skipped
+  entirely, not truncated.
+
+## Tray menu
+
+- Open history (`Ctrl+Shift+V`)
+- Pause capture / Resume capture
+- Start with Windows (checkbox)
+- Open `config.toml`
+- Quit
+
+## Where data is stored
+
+Folder `%APPDATA%\rustyclip`:
+
+- `config.toml` — settings;
+- `history.db` (+ `-wal`, `-shm`) — history (SQLite, WAL);
+- `images\` — full-size PNG images;
+- `thumbs\` — PNG thumbnails (up to 320×240);
+- `rustyclip.log` — errors only (hotkey, autostart, capture).
+
+To reset the history, delete `history.db`, `images` and `thumbs` while the app
+is closed. The app sends no data over the network.
+
+## Privacy
+
+- The clipboard is read only after a `WM_CLIPBOARDUPDATE` event.
+- The marker formats `ExcludeClipboardContentFromMonitorProcessing` and
+  `CanIncludeInClipboardHistory = 0` prevent an entry from being saved.
+- The source app is detected from the clipboard owner process (`GetClipboardOwner`
+  window, falling back to the foreground window). Processes in
+  `excluded_processes` are not recorded. The source app name is shown in the
+  list.
+- Entries put on the clipboard by rustyclip itself are not captured again.
+
+## Building from source
+
+Requirements:
+
+- Windows 10/11 x64;
+- Rust stable (tested with 1.101), toolchain `x86_64-pc-windows-msvc`;
+- Visual Studio Build Tools 2022 with the C++ Build Tools workload (MSVC and
+  Windows SDK for `link.exe`, `rc.exe` and building bundled SQLite).
+
+```powershell
+cargo build --release
+```
+
+Output: `target\release\rustyclip.exe` (~6 MB).
+
+- Static CRT linking is enabled in `.cargo/config.toml`
+  (`-C target-feature=+crt-static`), so the exe does not depend on
+  `VCRUNTIME140.dll`.
+- `build.rs` (the `winresource` crate) embeds the icon `assets\icon.ico` and
+  version metadata from `Cargo.toml`; `assets\icon.png` is used as the window
+  icon.
+- The tray icon is loaded from the exe resources (with a system icon fallback).
+
+### Tests
+
+```powershell
+cargo test
+```
+
+14 unit tests (hotkey parsing, DIB decoder/encoder, hashing, i18n, time
+formatting, etc.). The real-clipboard integration test (text, image, files) is
+ignored by default because it modifies the system clipboard:
+
+```powershell
+cargo test -- --ignored
+```
+
+Debugging: `rustyclip.exe --dump` (in a debug build prints the history to the
+console) and `%APPDATA%\rustyclip\rustyclip.log`.
+
+## Architecture
+
+```
+src/
+  main.rs           entry point, single instance, window icon, --dump
+  shared.rs         cross-thread state (Core, event channels, flags)
+  config.rs         config.toml and hotkey parsing
+  paths.rs          folders under %APPDATA%\rustyclip
+  history.rs        item model, hashing, previews
+  i18n.rs           RU/EN localization
+  store.rs          SQLite storage and Core logic (dedup, limits, pruning)
+  clipboard/win.rs  Win32 clipboard: text, DIB, HDROP, PNG read/write
+  platform.rs       hidden listener window, AddClipboardFormatListener,
+                    RegisterHotKey, tray, menu, autostart, capture worker
+  paste.rs          focus restore and SendInput Ctrl+V
+  app.rs            egui window: history, search, settings, previews
+  winutil.rs        Win32 helpers
+build.rs            Windows resources (icon, version)
+assets/             icon.ico, icon.png
+```
+
+Threads:
+
+- **UI (main)** — eframe/egui. When idle the window is hidden
+  (`ShowWindow(SW_HIDE)`) and consumes no CPU/GPU. On a `Show` event the
+  listener positions the window next to the cursor and shows it, then the UI
+  refreshes the list and takes focus. Hiding happens on a “settled” pass (no
+  pending repaint events) plus one `WM_PAINT` nudge; otherwise eframe's event
+  loop stays on `ControlFlow::Poll` and spins a core at 100%. The search cursor
+  does not blink, and clipboard capture does not request repaints while the
+  window is hidden.
+- **listener** — hidden Win32 window: clipboard notifications, global hotkey,
+  tray icon. Events reach the UI through a channel.
+- **capture** — reads the clipboard after a change, decodes DIB to RGBA,
+  encodes PNG and a thumbnail, writes the entry to SQLite.
+
+On paste, the entry is first written to the clipboard (owned by the hidden
+listener window, so the listener ignores that change), the window is hidden,
+then focus is returned to the target window and `Ctrl+V` is sent via
+`SendInput`.
+
+Clipboard formats read: `CF_HDROP` → files, `CF_DIBV5` / `CF_DIB` → image
+(16/24/32 bpp, BI_RGB / BI_BITFIELDS, alpha), otherwise `CF_UNICODETEXT` →
+text. Written: `CF_UNICODETEXT`, `CF_HDROP` (`DROPFILES` with wide paths),
+`CF_DIBV5` + `CF_DIB` + registered `PNG` format.
+
+## Limitations and known issues
+
+- Windows x64 only (Windows 10/11); there is no 32-bit build.
+- Requires working OpenGL drivers (`eframe/glow`). It works on normal PCs with
+  graphics drivers; in RDP or a VM with a basic display adapter the window may
+  fail to create — the app exits and `rustyclip.log` contains `eframe failed`.
+- The exe is unsigned: SmartScreen may warn and antivirus software may flag it
+  (global hotkey + clipboard monitoring + `SendInput`).
+- A global hotkey conflict with another app: change `hotkey` in `config.toml`.
+- Rare palettized DIB images (8 bpp and lower) are skipped.
+- Some apps put “lazy”/non-standard DIB data on the clipboard; in that case the
+  source app may be reported as the foreground window rather than the clipboard
+  owner.
+- No cloud sync and no shared history across devices.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](../../LICENSE-APACHE) or
+the [MIT license](../../LICENSE-MIT) at your option.
+
+Copyright (c) 2026 Ggoldys (https://github.com/Ggoldys)
+
+When distributing a built exe, third-party notices must also accompany it
+(MIT/Apache dependencies, OFL fonts, Unicode-3.0, etc.).
