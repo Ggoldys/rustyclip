@@ -9,7 +9,7 @@ use egui::{Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Stroke};
 use crate::history::{cleaned_app_name, single_line_preview, ClipItem, ClipKind};
 use crate::i18n::{Lang, Strings};
 use crate::paths::Paths;
-use crate::shared::{AppShared, UiEvent};
+use crate::shared::{AppShared, PasteDone, UiEvent};
 
 pub const WINDOW_W: f32 = 420.0;
 pub const WINDOW_H: f32 = 500.0;
@@ -127,6 +127,8 @@ enum Action {
 pub struct RustyClipApp {
     shared: Arc<AppShared>,
     events_rx: Receiver<UiEvent>,
+    paste_rx: Receiver<PasteDone>,
+    pending_paste: Option<u64>,
     rows: Vec<Row>,
     rows_rev: u64,
     query: String,
@@ -147,6 +149,7 @@ impl RustyClipApp {
         cc: &eframe::CreationContext<'_>,
         shared: Arc<AppShared>,
         events_rx: Receiver<UiEvent>,
+        paste_rx: Receiver<PasteDone>,
     ) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
@@ -161,6 +164,8 @@ impl RustyClipApp {
         let mut app = Self {
             shared,
             events_rx,
+            paste_rx,
+            pending_paste: None,
             rows: Vec::new(),
             rows_rev: 0,
             query: String::new(),
@@ -257,6 +262,9 @@ impl RustyClipApp {
         if !self.shared.ui_visible.swap(false, Ordering::Relaxed) {
             return;
         }
+        if self.pending_paste.take().is_some() {
+            self.shared.cancel_pending_paste();
+        }
         // Park off-screen first: pending repaint timers must fire while the window
         // is still paintable, otherwise eframe's event loop spins on ControlFlow::Poll.
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
@@ -310,54 +318,59 @@ impl RustyClipApp {
     fn paste_row(&mut self, ctx: &egui::Context, row_idx: usize, copy_only: bool) {
         let Some(row) = self.rows.get(row_idx) else { return };
         let item = row.item.clone();
+        let row_id = item.id;
+        let target_raw = self.shared.target_hwnd.load(Ordering::Relaxed);
         let lang = {
             let core = self.shared.core.lock().unwrap();
             core.config.lang()
         };
-        let mut image_too_large = false;
-        let image_png = if item.kind == ClipKind::Image {
-            item.image_file
-                .as_deref()
-                .and_then(|f| self.shared.paths.image_path_checked(f))
-                .and_then(|p| {
-                    let meta = std::fs::metadata(&p).ok()?;
-                    if meta.len() > crate::clipboard::win::MAX_IMAGE_FILE_BYTES as u64 {
-                        image_too_large = true;
-                        return None;
+        let generation = self.shared.next_paste_generation();
+        self.pending_paste = Some(generation);
+        self.status = None;
+        if let Err(e) = crate::platform::spawn_paste_prepare(
+            self.shared.clone(),
+            generation,
+            row_id,
+            copy_only,
+            target_raw,
+            item,
+            lang,
+        ) {
+            self.pending_paste = None;
+            self.shared.cancel_pending_paste();
+            self.status = Some(format!("{}: {e}", lang.strings().err_spawn_paste));
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_paste_results(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.paste_rx.try_recv() {
+            if self.pending_paste != Some(done.generation) {
+                continue;
+            }
+            self.pending_paste = None;
+            if done.generation != self.shared.paste_generation.load(Ordering::Relaxed) {
+                continue;
+            }
+            match done.result {
+                Ok(()) => {
+                    {
+                        let mut core = self.shared.core.lock().unwrap();
+                        core.touch(done.row_id);
                     }
-                    std::fs::read(p).ok()
-                })
-        } else {
-            None
-        };
-        if item.kind == ClipKind::Image && image_png.is_none() {
-            self.status = Some(if image_too_large {
-                lang.strings().err_image_too_large.to_string()
-            } else {
-                lang.strings().err_image_missing.to_string()
-            });
-            ctx.request_repaint();
-            return;
-        }
-        let owner = self.shared.listener_hwnd();
-        if let Err(e) =
-            crate::clipboard::win::set_clipboard(owner, &item, image_png.as_deref(), lang)
-        {
-            self.status = Some(e);
-            ctx.request_repaint();
-            return;
-        }
-        {
-            let mut core = self.shared.core.lock().unwrap();
-            core.touch(item.id);
-        }
-        self.rows_rev = 0;
-        let target = self.shared.target_hwnd.load(Ordering::Relaxed);
-        self.hide(ctx, false);
-        if copy_only {
-            crate::paste::restore_focus_soon(target);
-        } else {
-            crate::paste::paste_into(target);
+                    self.rows_rev = 0;
+                    self.hide(ctx, false);
+                    if done.copy_only {
+                        crate::paste::restore_focus_soon(done.target_raw);
+                    } else {
+                        crate::paste::paste_into(done.target_raw);
+                    }
+                }
+                Err(e) => {
+                    self.status = Some(e);
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 
@@ -420,6 +433,7 @@ impl eframe::App for RustyClipApp {
             }
         }
         self.handle_events(ctx);
+        self.handle_paste_results(ctx);
         if !self.shared.ui_visible.load(Ordering::Relaxed) {
             // Only hide the native window on a "settled" pass: if this pass began
             // with an outstanding repaint, egui has already queued one follow-up
@@ -1240,4 +1254,63 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.hovered.rounding = Rounding::same(6.0);
     visuals.widgets.active.rounding = Rounding::same(6.0);
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "stress test for large histories"]
+    fn large_history_row_rebuild_and_search_stress() {
+        let total = 20_000usize;
+        let now = crate::history::now_ms();
+        let items: Vec<ClipItem> = (0..total)
+            .map(|i| {
+                let mut text = format!("entry {i:05} {}", "lorem ipsum dolor sit amet ".repeat(8));
+                if i % 100 == 0 {
+                    text.push_str("needle");
+                }
+                let hash = crate::history::hash_parts(&[b"text", text.as_bytes()]);
+                ClipItem {
+                    id: i as i64 + 1,
+                    kind: ClipKind::Text,
+                    hash,
+                    created_at: now,
+                    last_used_at: now,
+                    pinned: i % 500 == 0,
+                    source_app: Some("stress.exe".to_string()),
+                    text: Some(Arc::from(text)),
+                    image_file: None,
+                    thumb_file: None,
+                    files: Vec::new(),
+                }
+            })
+            .collect();
+
+        let rebuild_started = Instant::now();
+        let rows: Vec<Row> = items.into_iter().map(Row::new).collect();
+        let rebuild_time = rebuild_started.elapsed();
+        assert_eq!(rows.len(), total);
+
+        let search_started = Instant::now();
+        let found = RustyClipApp::filter_indices(&rows, "needle", Filter::All);
+        let search_time = search_started.elapsed();
+        assert_eq!(found.len(), total / 100);
+
+        let typed_started = Instant::now();
+        let found = RustyClipApp::filter_indices(&rows, "needle entry 001", Filter::All);
+        let typed_time = typed_started.elapsed();
+        assert_eq!(found.len(), 1);
+
+        eprintln!(
+            "large UI history ({total} rows): rebuild {rebuild_time:?}, search {search_time:?}, two-term search {typed_time:?}"
+        );
+        let total_time = rebuild_time + search_time + typed_time;
+        assert!(
+            total_time < Duration::from_secs(10),
+            "large UI stress test took too long: {total_time:?}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -157,6 +158,22 @@ impl Store {
         Ok(())
     }
 
+    pub fn delete_items(&self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM items WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for id in ids {
+                stmt.execute(params![id]).map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     #[allow(dead_code)]
     pub fn get_by_hash(&self, hash: &str) -> Result<Option<i64>, String> {
         self.conn
@@ -212,12 +229,26 @@ impl Core {
                 if cap.files.is_empty() {
                     return Ok(());
                 }
-                hash_parts(&[b"files", cap.files.join("\n").as_bytes()])
+                let mut parts: Vec<&[u8]> = Vec::with_capacity(cap.files.len() + 1);
+                parts.push(b"files");
+                for file in &cap.files {
+                    parts.push(file.as_bytes());
+                }
+                hash_parts(&parts)
             }
         };
 
         let now = now_ms();
-        if let Some(pos) = self.items.iter().position(|i| i.hash == hash) {
+        let existing_pos = self.items.iter().position(|i| i.hash == hash).or_else(|| {
+            if cap.kind == ClipKind::Files {
+                self.items
+                    .iter()
+                    .position(|i| i.kind == ClipKind::Files && i.files == cap.files)
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = existing_pos {
             let id = self.items[pos].id;
             // Persist first: if SQLite fails, the in-memory item stays untouched.
             self.store.update_last_used(id, now, source_app.as_deref())?;
@@ -341,26 +372,7 @@ impl Core {
         // files stay consistent with the database (no orphaned cleanup).
         self.store.delete_item(id)?;
         let item = self.items.remove(pos);
-        if item.kind == ClipKind::Image {
-            if let Some(name) = item.image_file.as_deref() {
-                if let Some(path) = paths.image_path_checked(name) {
-                    crate::paths::remove_if_exists(&path);
-                } else {
-                    crate::platform::log_line(&format!(
-                        "refusing to remove image with unexpected file name: {name}"
-                    ));
-                }
-            }
-            if let Some(name) = item.thumb_file.as_deref() {
-                if let Some(path) = paths.thumb_path_checked(name) {
-                    crate::paths::remove_if_exists(&path);
-                } else {
-                    crate::platform::log_line(&format!(
-                        "refusing to remove thumb with unexpected file name: {name}"
-                    ));
-                }
-            }
-        }
+        remove_item_files(&item, paths);
         self.revision += 1;
         Ok(())
     }
@@ -375,6 +387,7 @@ impl Core {
         let now = now_ms();
         let max_items = self.config.max_items.max(1);
         let mut remove_ids: Vec<i64> = Vec::new();
+        let mut remove_set: HashSet<i64> = HashSet::new();
 
         if self.config.max_age_days > 0 {
             let days = i64::try_from(self.config.max_age_days).unwrap_or(i64::MAX);
@@ -382,6 +395,7 @@ impl Core {
             for item in &self.items {
                 if !item.pinned && item.last_used_at < cutoff {
                     remove_ids.push(item.id);
+                    remove_set.insert(item.id);
                 }
             }
         }
@@ -389,19 +403,54 @@ impl Core {
         let mut unpinned: Vec<i64> = self
             .items
             .iter()
-            .filter(|i| !i.pinned && !remove_ids.contains(&i.id))
+            .filter(|i| !i.pinned && !remove_set.contains(&i.id))
             .map(|i| i.id)
             .collect();
         if unpinned.len() > max_items {
             for id in unpinned.drain(max_items..) {
+                remove_set.insert(id);
                 remove_ids.push(id);
             }
         }
-
-        for id in remove_ids {
-            self.remove_item(id, paths)?;
+        if remove_ids.is_empty() {
+            return Ok(());
         }
+        // Delete the whole batch in one transaction and only then touch memory and
+        // image files, so a failed prune leaves the history consistent.
+        self.store.delete_items(&remove_ids)?;
+        for item in std::mem::take(&mut self.items) {
+            if remove_set.contains(&item.id) {
+                remove_item_files(&item, paths);
+            } else {
+                self.items.push(item);
+            }
+        }
+        self.revision += 1;
         Ok(())
+    }
+}
+
+fn remove_item_files(item: &ClipItem, paths: &Paths) {
+    if item.kind != ClipKind::Image {
+        return;
+    }
+    if let Some(name) = item.image_file.as_deref() {
+        if let Some(path) = paths.image_path_checked(name) {
+            crate::paths::remove_if_exists(&path);
+        } else {
+            crate::platform::log_line(&format!(
+                "refusing to remove image with unexpected file name: {name}"
+            ));
+        }
+    }
+    if let Some(name) = item.thumb_file.as_deref() {
+        if let Some(path) = paths.thumb_path_checked(name) {
+            crate::paths::remove_if_exists(&path);
+        } else {
+            crate::platform::log_line(&format!(
+                "refusing to remove thumb with unexpected file name: {name}"
+            ));
+        }
     }
 }
 
@@ -501,6 +550,141 @@ mod tests {
         let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].files, files);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn file_lists_differing_by_newline_do_not_collide() {
+        let paths = temp_paths("files_hash_collision");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        let newline_path = Captured {
+            kind: ClipKind::Files,
+            text: None,
+            png: None,
+            thumb_png: None,
+            files: vec!["C:\\a\nb.txt".to_string()],
+        };
+        let two_paths = Captured {
+            kind: ClipKind::Files,
+            text: None,
+            png: None,
+            thumb_png: None,
+            files: vec!["C:\\a".to_string(), "b.txt".to_string()],
+        };
+        core.add_capture(newline_path, &paths, None).unwrap();
+        core.add_capture(two_paths, &paths, None).unwrap();
+        assert_eq!(core.items.len(), 2);
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 2);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn legacy_file_hash_still_dedups_by_contents() {
+        let paths = temp_paths("files_legacy_hash");
+        let files = vec!["C:\\one.txt".to_string(), "C:\\two.txt".to_string()];
+        let legacy_hash = hash_parts(&[b"files", files.join("\n").as_bytes()]);
+        let store = Store::open(&paths.db).unwrap();
+        let id = store
+            .insert_item(&ClipItem {
+                id: 0,
+                kind: ClipKind::Files,
+                hash: legacy_hash,
+                created_at: 1,
+                last_used_at: 1,
+                pinned: false,
+                source_app: Some("old.exe".to_string()),
+                text: None,
+                image_file: None,
+                thumb_file: None,
+                files: files.clone(),
+            })
+            .unwrap();
+        assert!(id > 0);
+        let items = Store::open(&paths.db).unwrap().load_items().unwrap();
+        let mut core = Core::new(Store::open(&paths.db).unwrap(), Config::default(), items);
+        core.add_capture(
+            Captured {
+                kind: ClipKind::Files,
+                text: None,
+                png: None,
+                thumb_png: None,
+                files,
+            },
+            &paths,
+            Some("new.exe".to_string()),
+        )
+        .unwrap();
+        assert_eq!(core.items.len(), 1);
+        assert_eq!(core.items[0].source_app.as_deref(), Some("new.exe"));
+        assert!(core.items[0].last_used_at > 1);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    #[ignore = "stress test for large histories"]
+    fn large_history_load_prune_and_capture_stress() {
+        use std::time::{Duration, Instant};
+
+        let paths = temp_paths("large_history_stress");
+        let total = 20_000usize;
+        let started = Instant::now();
+        {
+            let store = Store::open(&paths.db).unwrap();
+            store.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            for i in 0..total {
+                let text = format!("item {i:05} {}", "x".repeat(200));
+                let hash = hash_parts(&[b"text", text.as_bytes()]);
+                let ts = now_ms() - (total - i) as i64;
+                store
+                    .conn
+                    .execute(
+                        "INSERT INTO items (kind, hash, created_at, last_used_at, pinned, source_app, text, image_file, thumb_file, files)
+                         VALUES ('text', ?1, ?2, ?3, 0, NULL, ?4, NULL, NULL, NULL)",
+                        rusqlite::params![hash, ts, ts, text],
+                    )
+                    .unwrap();
+            }
+            store.conn.execute_batch("COMMIT").unwrap();
+        }
+        let insert_time = started.elapsed();
+
+        let load_started = Instant::now();
+        let store = Store::open(&paths.db).unwrap();
+        let items = store.load_items().unwrap();
+        let load_time = load_started.elapsed();
+        assert_eq!(items.len(), total);
+
+        let config = Config {
+            max_items: 1000,
+            max_age_days: 36_500,
+            ..Config::default()
+        };
+        let mut core = Core::new(store, config, items);
+        let prune_started = Instant::now();
+        core.prune_on_startup(&paths);
+        let prune_time = prune_started.elapsed();
+        assert_eq!(core.items.len(), 1000);
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 1000);
+
+        let capture_started = Instant::now();
+        for i in 0..200 {
+            let text = format!("new item {i:03} {}", "y".repeat(200));
+            core.add_capture(text_capture(&text), &paths, None).unwrap();
+        }
+        let capture_time = capture_started.elapsed();
+        assert_eq!(core.items.len(), 1000);
+
+        eprintln!(
+            "large history ({total} items): insert {insert_time:?}, load {load_time:?}, prune_to_1000 {prune_time:?}, 200 captures {capture_time:?}"
+        );
+        let total_time = started.elapsed();
+        assert!(
+            total_time < Duration::from_secs(30),
+            "large history stress test took too long: {total_time:?}"
+        );
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

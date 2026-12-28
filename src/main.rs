@@ -92,15 +92,15 @@ fn main() {
     };
     let mut core = store::Core::new(store, config, items);
     core.prune_on_startup(&paths);
-    let (shared, events_rx, capture_rx) = shared::AppShared::new(paths, core, paused);
-    platform::spawn_capture_worker(shared.clone(), capture_rx);
+    let (shared, events_rx, paste_rx) = shared::AppShared::new(paths, core, paused);
+    platform::spawn_capture_worker(shared.clone());
 
     let shared_for_app = shared.clone();
     let creator = move |cc: &eframe::CreationContext<'_>| -> Result<
         Box<dyn eframe::App>,
         Box<dyn std::error::Error + Send + Sync>,
     > {
-        let app = app::RustyClipApp::new(cc, shared_for_app.clone(), events_rx);
+        let app = app::RustyClipApp::new(cc, shared_for_app.clone(), events_rx, paste_rx);
         platform::spawn_listener(shared_for_app.clone());
         Ok(Box::new(app))
     };

@@ -24,8 +24,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::history::{ClipItem, ClipKind};
 use crate::i18n::Lang;
-use crate::shared::{AppShared, CaptureJob, UiEvent};
+use crate::shared::{AppShared, CaptureJob, PasteDone, UiEvent};
 use crate::winutil;
 
 const CLASS_NAME: &str = "RustyClipListenerWindow";
@@ -39,6 +40,7 @@ const MENU_PAUSE: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
 const MENU_CONFIG: usize = 1004;
 const MENU_EXIT: usize = 1005;
+const VIEWER_FORWARD_TIMEOUT_MS: u32 = 500;
 static STATE: OnceLock<Arc<ListenerState>> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
@@ -87,15 +89,13 @@ fn report_spawn_failure(message: &str, error: &std::io::Error) {
     winutil::message_box_error("rustyclip", &text);
 }
 
-pub fn spawn_capture_worker(
-    shared: Arc<AppShared>,
-    capture_rx: std::sync::mpsc::Receiver<CaptureJob>,
-) {
+pub fn spawn_capture_worker(shared: Arc<AppShared>) {
     let shared_for_msg = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("rustyclip-capture".to_string())
         .spawn(move || {
-            while let Ok(job) = capture_rx.recv() {
+            loop {
+                let job = shared.capture_queue.pop_blocking();
                 if shared.paused.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -129,6 +129,80 @@ pub fn spawn_capture_worker(
         };
         report_spawn_failure(msg, &e);
     }
+}
+
+fn load_paste_image(shared: &AppShared, item: &ClipItem, lang: Lang) -> Result<Option<Vec<u8>>, String> {
+    if item.kind != ClipKind::Image {
+        return Ok(None);
+    }
+    let t = lang.strings();
+    let path = item
+        .image_file
+        .as_deref()
+        .and_then(|f| shared.paths.image_path_checked(f))
+        .ok_or_else(|| t.err_image_missing.to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|_| t.err_image_missing.to_string())?;
+    if meta.len() > crate::clipboard::win::MAX_IMAGE_FILE_BYTES as u64 {
+        return Err(t.err_image_too_large.to_string());
+    }
+    let png = std::fs::read(&path).map_err(|_| t.err_image_missing.to_string())?;
+    Ok(Some(png))
+}
+
+pub fn spawn_paste_prepare(
+    shared: Arc<AppShared>,
+    generation: u64,
+    row_id: i64,
+    copy_only: bool,
+    target_raw: isize,
+    item: ClipItem,
+    lang: Lang,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("rustyclip-paste-prepare".to_string())
+        .spawn(move || {
+            let image = load_paste_image(&shared, &item, lang);
+            if shared.paste_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let result = match image {
+                Ok(image_png) => crate::clipboard::win::set_clipboard(
+                    shared.listener_hwnd(),
+                    &item,
+                    image_png.as_deref(),
+                    lang,
+                ),
+                Err(e) => Err(e),
+            };
+            if shared.paste_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let _ = shared.paste_tx.send(PasteDone {
+                generation,
+                row_id,
+                copy_only,
+                target_raw,
+                result,
+            });
+            shared.request_repaint();
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+unsafe fn forward_to_next_viewer(next_raw: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    if next_raw == 0 {
+        return;
+    }
+    let _ = SendMessageTimeoutW(
+        winutil::hwnd_from_raw(next_raw),
+        msg,
+        wparam,
+        lparam,
+        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+        VIEWER_FORWARD_TIMEOUT_MS,
+        None,
+    );
 }
 
 pub fn spawn_listener(shared: Arc<AppShared>) {
@@ -258,18 +332,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
     match msg {
         WM_DRAWCLIPBOARD => {
-            let next = STATE
-                .get()
-                .map(|st| st.next_viewer.load(Ordering::Relaxed))
-                .unwrap_or(0);
-            if next != 0 {
-                SendMessageW(
-                    winutil::hwnd_from_raw(next),
-                    WM_DRAWCLIPBOARD,
-                    Some(wparam),
-                    Some(lparam),
-                );
-            }
             let owner_is_ours = GetClipboardOwner().map(|o| o == hwnd).unwrap_or(false);
             if !owner_is_ours {
                 if let Some(st) = STATE.get() {
@@ -285,7 +347,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             });
                             if !excluded {
                                 if let Some(raw) = crate::clipboard::win::read_clipboard_raw(&cfg) {
-                                    let _ = st.shared.capture_tx.send(CaptureJob {
+                                    st.shared.capture_queue.push_latest(CaptureJob {
                                         raw,
                                         source_app: source,
                                     });
@@ -295,6 +357,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
             }
+            let next = STATE
+                .get()
+                .map(|st| st.next_viewer.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            forward_to_next_viewer(next, WM_DRAWCLIPBOARD, wparam, lparam);
             LRESULT(0)
         }
         WM_CHANGECBCHAIN => {
@@ -302,13 +369,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let next = st.next_viewer.load(Ordering::Relaxed);
                 if lparam.0 == next {
                     st.next_viewer.store(wparam.0 as isize, Ordering::Relaxed);
-                } else if next != 0 {
-                    SendMessageW(
-                        winutil::hwnd_from_raw(next),
-                        msg,
-                        Some(wparam),
-                        Some(lparam),
-                    );
+                } else {
+                    forward_to_next_viewer(next, msg, wparam, lparam);
                 }
             }
             LRESULT(0)
