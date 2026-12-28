@@ -117,9 +117,17 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn update_last_used(&self, id: i64, ts: i64) -> Result<(), String> {
+    pub fn update_last_used(
+        &self,
+        id: i64,
+        ts: i64,
+        source_app: Option<&str>,
+    ) -> Result<(), String> {
         self.conn
-            .execute("UPDATE items SET last_used_at = ?1 WHERE id = ?2", params![ts, id])
+            .execute(
+                "UPDATE items SET last_used_at = ?1, source_app = COALESCE(?2, source_app) WHERE id = ?3",
+                params![ts, source_app, id],
+            )
             .map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -206,7 +214,8 @@ impl Core {
             if source_app.is_some() {
                 existing.source_app = source_app;
             }
-            self.store.update_last_used(existing.id, now)?;
+            self.store
+                .update_last_used(existing.id, now, existing.source_app.as_deref())?;
             self.sort_items();
             self.revision += 1;
             return Ok(());
@@ -243,8 +252,8 @@ impl Core {
         };
         item.id = self.store.insert_item(&item)?;
         self.items.push(item);
-        self.prune(paths)?;
         self.sort_items();
+        self.prune(paths)?;
         self.revision += 1;
         Ok(())
     }
@@ -253,7 +262,7 @@ impl Core {
         let now = now_ms();
         if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
             item.last_used_at = now;
-            let _ = self.store.update_last_used(id, now);
+            let _ = self.store.update_last_used(id, now, None);
             self.sort_items();
             self.revision += 1;
         }
@@ -330,4 +339,74 @@ fn sort_order(a: &ClipItem, b: &ClipItem) -> std::cmp::Ordering {
         .cmp(&a.pinned)
         .then(b.last_used_at.cmp(&a.last_used_at))
         .then(b.id.cmp(&a.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_paths(tag: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!("rustyclip_test_{}_{}", tag, now_ms()));
+        let paths = Paths::from_root(root);
+        paths.ensure().unwrap();
+        paths
+    }
+
+    fn text_capture(text: &str) -> Captured {
+        Captured {
+            kind: ClipKind::Text,
+            text: Some(text.to_string()),
+            png: None,
+            thumb_png: None,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn new_capture_survives_prune_at_limit() {
+        let paths = temp_paths("prune");
+        let config = Config {
+            max_items: 3,
+            max_age_days: 0,
+            ..Config::default()
+        };
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, config, Vec::new());
+        for text in ["one", "two", "three", "four"] {
+            core.add_capture(text_capture(text), &paths, Some("test.exe".to_string()))
+                .unwrap();
+        }
+        assert_eq!(core.items.len(), 3);
+        let texts: Vec<&str> = core
+            .items
+            .iter()
+            .map(|i| i.text.as_deref().unwrap_or(""))
+            .collect();
+        assert!(texts.contains(&"four"), "newest capture was pruned: {texts:?}");
+        assert!(texts.contains(&"two"), "wrong survivors: {texts:?}");
+        assert!(!texts.contains(&"one"), "oldest item should be pruned: {texts:?}");
+
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 3);
+        assert!(reloaded.iter().any(|i| i.text.as_deref() == Some("four")));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn dedup_capture_persists_source_app() {
+        let paths = temp_paths("source");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        core.add_capture(text_capture("same"), &paths, Some("first.exe".to_string()))
+            .unwrap();
+        core.add_capture(text_capture("same"), &paths, Some("second.exe".to_string()))
+            .unwrap();
+        assert_eq!(core.items.len(), 1);
+        assert_eq!(core.items[0].source_app.as_deref(), Some("second.exe"));
+
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].source_app.as_deref(), Some("second.exe"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
 }

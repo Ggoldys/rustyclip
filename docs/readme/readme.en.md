@@ -47,6 +47,24 @@ entries, autostart and two interface languages.
   C++ Redistributable needed) and embeds the icon and version info.
   Requirements: Windows 10/11 x64 and working OpenGL drivers.
 
+## Comparison with Win+V
+
+| What | Windows (`Win+V`) | rustyclip |
+| --- | --- | --- |
+| Files from File Explorer | no | **yes** (`CF_HDROP`) |
+| Search | partial (text only, last 25 entries) | **yes** (entire history) |
+| Type filters / pinned | no | **yes** (All / Text / Images / Files / Pinned) |
+| Rich text (HTML) | yes | no, plain text only |
+| History size | 25 entries | 500 by default, configurable |
+| Survives reboot | no (except pinned) | **yes** (SQLite) |
+| Image previews in list | no | **yes** (thumbnails) |
+| Invocation / window | `Win+V`, system panel | `Ctrl+Shift+V` (configurable), compact window next to the cursor |
+| Tray + autostart | system panel | **yes** |
+| UI languages | system UI | RU/EN switchable |
+| Cross-device sync | yes (Microsoft account) | no, local only |
+
+*Windows `Win+V` features depend on the Windows version and privacy settings.*
+
 ## Quick start
 
 Files in [Releases](https://github.com/Ggoldys/rustyclip/releases/latest):

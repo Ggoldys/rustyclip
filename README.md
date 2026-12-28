@@ -34,6 +34,24 @@ Put the exe in a permanent folder, run it (SmartScreen: “More info” →
 “Run anyway”), and press `Ctrl+Shift+V`. Settings (autostart, language RU/EN)
 open from the gear icon in the window.
 
+## rustyclip vs Windows clipboard (`Win+V`)
+
+| What | Windows (`Win+V`) | rustyclip |
+| --- | --- | --- |
+| Files from File Explorer | no | **yes** (`CF_HDROP`) |
+| Search | partial (text only, last 25 entries) | **yes** (entire history) |
+| Type filters / pinned | no | **yes** (All / Text / Images / Files / Pinned) |
+| Rich text (HTML) | yes | no, plain text only |
+| History size | 25 entries | 500 by default, configurable |
+| Survives reboot | no (except pinned) | **yes** (SQLite) |
+| Image previews in list | no | **yes** (thumbnails) |
+| Invocation / window | `Win+V`, system panel | `Ctrl+Shift+V` (configurable), compact window next to the cursor |
+| Tray + autostart | system panel | **yes** |
+| UI languages | system UI | RU/EN switchable |
+| Cross-device sync | yes (Microsoft account) | no, local only |
+
+*Windows `Win+V` features depend on the Windows version and privacy settings.*
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
