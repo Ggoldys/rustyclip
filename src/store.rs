@@ -414,6 +414,33 @@ mod tests {
     }
 
     #[test]
+    fn delete_db_failure_keeps_item_and_files() {
+        let paths = temp_paths("delete_fail");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        let cap = Captured {
+            kind: ClipKind::Image,
+            text: None,
+            png: Some(vec![1, 2, 3]),
+            thumb_png: Some(vec![4, 5]),
+            files: Vec::new(),
+        };
+        core.add_capture(cap, &paths, Some("app.exe".to_string())).unwrap();
+        let item = core.items[0].clone();
+        let image_path = paths.image_path(item.image_file.as_deref().unwrap());
+        let thumb_path = paths.thumb_path(item.thumb_file.as_deref().unwrap());
+
+        // Break the database to simulate a failed DELETE.
+        core.store.conn.execute_batch("DROP TABLE items").unwrap();
+        let res = core.remove_item(item.id, &paths);
+        assert!(res.is_err());
+        assert_eq!(core.items.len(), 1);
+        assert!(image_path.exists());
+        assert!(thumb_path.exists());
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
     fn delete_removes_db_row_and_image_files() {
         let paths = temp_paths("delete");
         let store = Store::open(&paths.db).unwrap();

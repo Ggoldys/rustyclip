@@ -275,6 +275,14 @@ mod tests {
     }
 
     #[test]
+    fn spawn_error_messages_are_localized() {
+        for lang in [Lang::Ru, Lang::En] {
+            assert!(!lang.strings().err_spawn_capture.is_empty());
+            assert!(!lang.strings().err_spawn_listener.is_empty());
+        }
+    }
+
+    #[test]
     fn language_codes_roundtrip() {
         assert_eq!(Lang::from_code("en").code(), "en");
         assert_eq!(Lang::from_code("EN").code(), "en");
