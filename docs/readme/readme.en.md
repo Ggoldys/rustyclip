@@ -49,13 +49,15 @@ entries, autostart and two interface languages.
 
 ## Quick start
 
-1. Copy `rustyclip.exe` to a permanent folder, e.g.
+1. Download the latest `rustyclip.exe` from
+   [Releases](https://github.com/Ggoldys/rustyclip/releases/latest).
+2. Copy `rustyclip.exe` to a permanent folder, e.g.
    `%LOCALAPPDATA%\Programs\rustyclip\`. Avoid running it from an archive or a
    temporary folder.
-2. Run `rustyclip.exe`. If Windows SmartScreen warns (the exe is unsigned):
+3. Run `rustyclip.exe`. If Windows SmartScreen warns (the exe is unsigned):
    “More info” → “Run anyway”.
-3. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
-4. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
+4. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
+5. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
    pick the language `[RU]` / `[EN]`.
 
 Notes:
