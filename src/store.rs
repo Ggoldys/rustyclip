@@ -76,7 +76,15 @@ impl Store {
                 continue;
             };
             let files = files
-                .map(|s| s.split('\n').filter(|p| !p.is_empty()).map(str::to_string).collect())
+                .map(|s| {
+                    // New rows are NUL-separated (NUL is illegal in Windows paths);
+                    // legacy rows used newline separation.
+                    let sep = if s.contains('\0') { '\0' } else { '\n' };
+                    s.split(sep)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
                 .unwrap_or_default();
             items.push(ClipItem {
                 id,
@@ -110,7 +118,7 @@ impl Store {
                     item.text.as_deref(),
                     item.image_file,
                     item.thumb_file,
-                    if item.files.is_empty() { None } else { Some(item.files.join("\n")) },
+                    if item.files.is_empty() { None } else { Some(item.files.join("\0")) },
                 ],
             )
             .map_err(|e| format!("insert item: {e}"))?;
@@ -335,14 +343,32 @@ impl Core {
         let item = self.items.remove(pos);
         if item.kind == ClipKind::Image {
             if let Some(name) = item.image_file.as_deref() {
-                crate::paths::remove_if_exists(&paths.image_path(name));
+                if let Some(path) = paths.image_path_checked(name) {
+                    crate::paths::remove_if_exists(&path);
+                } else {
+                    crate::platform::log_line(&format!(
+                        "refusing to remove image with unexpected file name: {name}"
+                    ));
+                }
             }
             if let Some(name) = item.thumb_file.as_deref() {
-                crate::paths::remove_if_exists(&paths.thumb_path(name));
+                if let Some(path) = paths.thumb_path_checked(name) {
+                    crate::paths::remove_if_exists(&path);
+                } else {
+                    crate::platform::log_line(&format!(
+                        "refusing to remove thumb with unexpected file name: {name}"
+                    ));
+                }
             }
         }
         self.revision += 1;
         Ok(())
+    }
+
+    pub fn prune_on_startup(&mut self, paths: &Paths) {
+        if let Err(e) = self.prune(paths) {
+            crate::platform::log_line(&format!("startup prune failed: {e}"));
+        }
     }
 
     fn prune(&mut self, paths: &Paths) -> Result<(), String> {
@@ -452,6 +478,91 @@ mod tests {
         let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
         assert_eq!(reloaded.len(), 1);
         assert_eq!(reloaded[0].source_app.as_deref(), Some("second.exe"));
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn files_with_newline_survive_roundtrip() {
+        let paths = temp_paths("files_newline");
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), Vec::new());
+        let files = vec![
+            "C:\\temp\\line1\nline2.txt".to_string(),
+            "D:\\обычный\\файл.txt".to_string(),
+        ];
+        let cap = Captured {
+            kind: ClipKind::Files,
+            text: None,
+            png: None,
+            thumb_png: None,
+            files: files.clone(),
+        };
+        core.add_capture(cap, &paths, None).unwrap();
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].files, files);
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn corrupted_image_name_does_not_delete_outside_file() {
+        let paths = temp_paths("malicious_name");
+        let outside = paths.root.join("outside.png");
+        fs::write(&outside, b"important").unwrap();
+        let store = Store::open(&paths.db).unwrap();
+        let item = ClipItem {
+            id: 0,
+            kind: ClipKind::Image,
+            hash: "hash".to_string(),
+            created_at: 1,
+            last_used_at: 1,
+            pinned: false,
+            source_app: None,
+            text: None,
+            image_file: Some("../outside.png".to_string()),
+            thumb_file: Some("..\\outside.png".to_string()),
+            files: Vec::new(),
+        };
+        let id = store.insert_item(&item).unwrap();
+        let mut item = item;
+        item.id = id;
+        let store = Store::open(&paths.db).unwrap();
+        let mut core = Core::new(store, Config::default(), vec![item]);
+        core.delete(id, &paths);
+        assert!(core.items.is_empty());
+        assert!(outside.exists(), "file outside images dir must not be deleted");
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn startup_prune_applies_limits() {
+        let paths = temp_paths("startup_prune");
+        let store = Store::open(&paths.db).unwrap();
+        let mut writer = Core::new(store, Config::default(), Vec::new());
+        for text in ["a", "b", "c", "d"] {
+            writer.add_capture(text_capture(text), &paths, None).unwrap();
+        }
+        assert_eq!(writer.items.len(), 4);
+
+        let store = Store::open(&paths.db).unwrap();
+        let items = store.load_items().unwrap();
+        let config = Config {
+            max_items: 2,
+            max_age_days: 0,
+            ..Config::default()
+        };
+        let mut core = Core::new(store, config, items);
+        assert_eq!(core.items.len(), 4);
+        core.prune_on_startup(&paths);
+        assert_eq!(core.items.len(), 2);
+        let texts: Vec<&str> = core
+            .items
+            .iter()
+            .map(|i| i.text.as_deref().unwrap_or(""))
+            .collect();
+        assert!(texts.contains(&"d") && texts.contains(&"c"), "{texts:?}");
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert_eq!(reloaded.len(), 2);
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 

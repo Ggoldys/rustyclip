@@ -90,7 +90,8 @@ fn main() {
             Vec::new()
         }
     };
-    let core = store::Core::new(store, config, items);
+    let mut core = store::Core::new(store, config, items);
+    core.prune_on_startup(&paths);
     let (shared, events_rx, capture_rx) = shared::AppShared::new(paths, core, paused);
     platform::spawn_capture_worker(shared.clone(), capture_rx);
 

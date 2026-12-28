@@ -1,5 +1,5 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::sleep;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{
     WPARAM,
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
+use windows::Win32::System::DataExchange::{ChangeClipboardChain, GetClipboardOwner, SetClipboardViewer};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::i18n::Lang;
-use crate::shared::{AppShared, UiEvent};
+use crate::shared::{AppShared, CaptureJob, UiEvent};
 use crate::winutil;
 
 const CLASS_NAME: &str = "RustyClipListenerWindow";
@@ -46,6 +46,7 @@ static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 struct ListenerState {
     shared: Arc<AppShared>,
     hotkey_label: String,
+    next_viewer: AtomicIsize,
 }
 
 pub fn log_line(msg: &str) {
@@ -86,12 +87,15 @@ fn report_spawn_failure(message: &str, error: &std::io::Error) {
     winutil::message_box_error("rustyclip", &text);
 }
 
-pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc::Receiver<()>) {
+pub fn spawn_capture_worker(
+    shared: Arc<AppShared>,
+    capture_rx: std::sync::mpsc::Receiver<CaptureJob>,
+) {
     let shared_for_msg = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("rustyclip-capture".to_string())
         .spawn(move || {
-            while capture_rx.recv().is_ok() {
+            while let Ok(job) = capture_rx.recv() {
                 if shared.paused.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -99,21 +103,11 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>, capture_rx: std::sync::mpsc:
                     let core = shared.core.lock().unwrap();
                     core.config.clone()
                 };
-                let fg = winutil::foreground_process_name()
-                    .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"));
-                let source = winutil::clipboard_source_process_name()
-                    .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"))
-                    .or_else(|| fg.clone());
-                if let Some(name) = source.as_deref() {
-                    if cfg.excluded_processes.iter().any(|e| e.eq_ignore_ascii_case(name)) {
-                        continue;
-                    }
-                }
-                if let Some(cap) = crate::clipboard::win::read_clipboard(&cfg) {
+                if let Some(cap) = crate::clipboard::win::finish_capture(job.raw, &cfg) {
                     let kind = cap.kind;
                     let res = {
                         let mut core = shared.core.lock().unwrap();
-                        core.add_capture(cap, &shared.paths, source)
+                        core.add_capture(cap, &shared.paths, job.source_app)
                     };
                     if let Err(e) = res {
                         log_line(&format!("capture ({kind:?}): {e}"));
@@ -212,11 +206,19 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
         let state = Arc::new(ListenerState {
             shared: shared.clone(),
             hotkey_label: cfg.hotkey.clone(),
+            next_viewer: AtomicIsize::new(0),
         });
-        let _ = STATE.set(state);
+        let _ = STATE.set(state.clone());
 
-        if let Err(e) = AddClipboardFormatListener(hwnd) {
-            log_line(&format!("AddClipboardFormatListener: {e}"));
+        match SetClipboardViewer(hwnd) {
+            Ok(next) => state.next_viewer.store(winutil::hwnd_raw(next), Ordering::Relaxed),
+            Err(e) => {
+                // No previous viewer makes SetClipboardViewer return NULL, which the
+                // windows crate reports as an error with last-error 0.
+                if GetLastError() != ERROR_SUCCESS {
+                    log_line(&format!("SetClipboardViewer: {e}"));
+                }
+            }
         }
 
         add_tray_icon(hwnd);
@@ -255,13 +257,58 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return LRESULT(0);
     }
     match msg {
-        WM_CLIPBOARDUPDATE => {
+        WM_DRAWCLIPBOARD => {
+            let next = STATE
+                .get()
+                .map(|st| st.next_viewer.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            if next != 0 {
+                SendMessageW(
+                    winutil::hwnd_from_raw(next),
+                    WM_DRAWCLIPBOARD,
+                    Some(wparam),
+                    Some(lparam),
+                );
+            }
             let owner_is_ours = GetClipboardOwner().map(|o| o == hwnd).unwrap_or(false);
             if !owner_is_ours {
                 if let Some(st) = STATE.get() {
                     if !st.shared.paused.load(Ordering::Relaxed) {
-                        let _ = st.shared.capture_tx.send(());
+                        if let Ok(cfg) = st.shared.core.lock().map(|core| core.config.clone()) {
+                            let fg = winutil::foreground_process_name()
+                                .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"));
+                            let source = winutil::clipboard_source_process_name()
+                                .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"))
+                                .or_else(|| fg.clone());
+                            let excluded = source.as_deref().is_some_and(|name| {
+                                cfg.excluded_processes.iter().any(|e| e.eq_ignore_ascii_case(name))
+                            });
+                            if !excluded {
+                                if let Some(raw) = crate::clipboard::win::read_clipboard_raw(&cfg) {
+                                    let _ = st.shared.capture_tx.send(CaptureJob {
+                                        raw,
+                                        source_app: source,
+                                    });
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHANGECBCHAIN => {
+            if let Some(st) = STATE.get() {
+                let next = st.next_viewer.load(Ordering::Relaxed);
+                if lparam.0 == next {
+                    st.next_viewer.store(wparam.0 as isize, Ordering::Relaxed);
+                } else if next != 0 {
+                    SendMessageW(
+                        winutil::hwnd_from_raw(next),
+                        msg,
+                        Some(wparam),
+                        Some(lparam),
+                    );
                 }
             }
             LRESULT(0)
@@ -295,6 +342,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(st) = STATE.get() {
+                let next = st.next_viewer.swap(0, Ordering::Relaxed);
+                let _ = ChangeClipboardChain(hwnd, winutil::hwnd_from_raw(next));
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }

@@ -21,6 +21,21 @@ const OPEN_RETRIES: u32 = 15;
 const THUMB_MAX_W: u32 = 320;
 const THUMB_MAX_H: u32 = 240;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+pub const MAX_IMAGE_FILE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Reads PNG dimensions from the IHDR chunk without decoding pixels.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if bytes.len() < 24 || bytes[..8] != SIGNATURE {
+        return None;
+    }
+    if bytes[8..16] != [0, 0, 0, 13, b'I', b'H', b'D', b'R'] {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
 
 fn open_clipboard_retry(hwnd: Option<HWND>) -> bool {
     for _ in 0..OPEN_RETRIES {
@@ -40,16 +55,77 @@ fn register_format(name: PCWSTR) -> u32 {
     unsafe { RegisterClipboardFormatW(name) }
 }
 
+#[derive(Debug)]
+pub enum RawCapture {
+    Text(String),
+    Files(Vec<String>),
+    Image(Vec<Vec<u8>>),
+}
+
+#[cfg(test)]
 pub fn read_clipboard(cfg: &Config) -> Option<Captured> {
+    let raw = read_clipboard_raw(cfg)?;
+    finish_capture(raw, cfg)
+}
+
+pub fn read_clipboard_raw(cfg: &Config) -> Option<RawCapture> {
     if !open_clipboard_retry(None) {
         return None;
     }
-    let result = unsafe { read_clipboard_locked(cfg) };
+    let result = unsafe { read_clipboard_raw_locked(cfg) };
     let _ = unsafe { CloseClipboard() };
     result
 }
 
-unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
+pub fn finish_capture(raw: RawCapture, cfg: &Config) -> Option<Captured> {
+    let max_image_bytes = cfg.max_image_mb.saturating_mul(1024 * 1024).max(1024 * 1024);
+    match raw {
+        RawCapture::Text(text) => {
+            if text.is_empty() {
+                None
+            } else {
+                Some(Captured {
+                    kind: ClipKind::Text,
+                    text: Some(text),
+                    png: None,
+                    thumb_png: None,
+                    files: Vec::new(),
+                })
+            }
+        }
+        RawCapture::Files(files) => {
+            if files.is_empty() {
+                None
+            } else {
+                Some(Captured {
+                    kind: ClipKind::Files,
+                    text: None,
+                    png: None,
+                    thumb_png: None,
+                    files,
+                })
+            }
+        }
+        RawCapture::Image(candidates) => {
+            for bytes in candidates {
+                if let Some(rgba) = decode_dib(&bytes) {
+                    if let Some((png, thumb)) = encode_pngs(&rgba, max_image_bytes) {
+                        return Some(Captured {
+                            kind: ClipKind::Image,
+                            text: None,
+                            png: Some(png),
+                            thumb_png: Some(thumb),
+                            files: Vec::new(),
+                        });
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
     let exclude_fmt = register_format(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
     if exclude_fmt != 0 && is_format_available(exclude_fmt) {
         return None;
@@ -89,20 +165,14 @@ unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
                     }
                 }
                 if !files.is_empty() {
-                    return Some(Captured {
-                        kind: ClipKind::Files,
-                        text: None,
-                        png: None,
-                        thumb_png: None,
-                        files,
-                    });
+                    return Some(RawCapture::Files(files));
                 }
             }
         }
     }
 
-    // Try CF_DIBV5 first, then fall back to CF_DIB if the V5 data is corrupt
-    // or rejected by the limits.
+    // Snapshot every available DIB format; decoding happens later in the worker.
+    let mut image_candidates: Vec<Vec<u8>> = Vec::new();
     for image_format in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
         if !is_format_available(image_format) {
             continue;
@@ -116,25 +186,13 @@ unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
             continue;
         }
         let size = GlobalSize(hglobal);
-        let bytes = if size > 0 && size <= max_image_bytes {
-            Some(std::slice::from_raw_parts(ptr as *const u8, size).to_vec())
-        } else {
-            None
-        };
-        let _ = GlobalUnlock(hglobal);
-        if let Some(bytes) = bytes {
-            if let Some(rgba) = decode_dib(&bytes) {
-                if let Some((png, thumb)) = encode_pngs(&rgba, max_image_bytes) {
-                    return Some(Captured {
-                        kind: ClipKind::Image,
-                        text: None,
-                        png: Some(png),
-                        thumb_png: Some(thumb),
-                        files: Vec::new(),
-                    });
-                }
-            }
+        if size > 0 && size <= max_image_bytes {
+            image_candidates.push(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
         }
+        let _ = GlobalUnlock(hglobal);
+    }
+    if !image_candidates.is_empty() {
+        return Some(RawCapture::Image(image_candidates));
     }
 
     if is_format_available(CF_UNICODETEXT.0 as u32) {
@@ -162,13 +220,7 @@ unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
                 let _ = GlobalUnlock(hglobal);
                 if let Some(text) = text {
                     if text.len() <= max_text_bytes {
-                        return Some(Captured {
-                            kind: ClipKind::Text,
-                            text: Some(text),
-                            png: None,
-                            thumb_png: None,
-                            files: Vec::new(),
-                        });
+                        return Some(RawCapture::Text(text));
                     }
                 }
             }
@@ -424,6 +476,18 @@ fn build_dib_formats(img: &RgbaImage) -> (Vec<u8>, Vec<u8>) {
 
 fn prepare_image(png: &[u8], lang: Lang) -> Result<Vec<(u32, HGLOBAL)>, String> {
     let t = lang.strings();
+    if png.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(t.err_image_too_large.to_string());
+    }
+    let (width, height) = png_dimensions(png).ok_or_else(|| {
+        format!("{}: invalid PNG header", t.err_clipboard_prefix)
+    })?;
+    if width == 0
+        || height == 0
+        || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
+    {
+        return Err(t.err_image_too_large.to_string());
+    }
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?
         .to_rgba8();
@@ -527,6 +591,39 @@ mod tests {
 
     fn lock_clipboard() -> MutexGuard<'static, ()> {
         CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        png[8..16].copy_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn png_dimensions_require_signature_and_ihdr() {
+        assert_eq!(png_dimensions(&png_header(640, 480)), Some((640, 480)));
+        let mut bad_sig = png_header(1, 1);
+        bad_sig[0] = 0;
+        assert_eq!(png_dimensions(&bad_sig), None);
+        let mut bad_chunk = png_header(1, 1);
+        bad_chunk[12] = b'X';
+        assert_eq!(png_dimensions(&bad_chunk), None);
+        assert_eq!(png_dimensions(&[0u8; 23]), None);
+    }
+
+    #[test]
+    fn prepare_image_rejects_oversized_or_zero_dimensions_before_decode() {
+        let err = prepare_image(&png_header(100_000, 100_000), Lang::En).unwrap_err();
+        assert_eq!(err, "Image is too large");
+        let err = prepare_image(&png_header(0, 10), Lang::Ru).unwrap_err();
+        assert_eq!(err, Lang::Ru.strings().err_image_too_large);
+        let err = prepare_image(&png_header(10, 0), Lang::En).unwrap_err();
+        assert_eq!(err, "Image is too large");
+        let err = prepare_image(b"not a png", Lang::En).unwrap_err();
+        assert!(err.starts_with("Clipboard error:"), "{err}");
     }
 
     fn v5_header(w: i32, h: i32, bpp: u16, compression: u32) -> Vec<u8> {

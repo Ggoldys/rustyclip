@@ -314,15 +314,28 @@ impl RustyClipApp {
             let core = self.shared.core.lock().unwrap();
             core.config.lang()
         };
+        let mut image_too_large = false;
         let image_png = if item.kind == ClipKind::Image {
             item.image_file
-                .as_ref()
-                .and_then(|f| std::fs::read(self.shared.paths.image_path(f)).ok())
+                .as_deref()
+                .and_then(|f| self.shared.paths.image_path_checked(f))
+                .and_then(|p| {
+                    let meta = std::fs::metadata(&p).ok()?;
+                    if meta.len() > crate::clipboard::win::MAX_IMAGE_FILE_BYTES as u64 {
+                        image_too_large = true;
+                        return None;
+                    }
+                    std::fs::read(p).ok()
+                })
         } else {
             None
         };
         if item.kind == ClipKind::Image && image_png.is_none() {
-            self.status = Some(lang.strings().err_image_missing.to_string());
+            self.status = Some(if image_too_large {
+                lang.strings().err_image_too_large.to_string()
+            } else {
+                lang.strings().err_image_missing.to_string()
+            });
             ctx.request_repaint();
             return;
         }
@@ -1001,7 +1014,8 @@ fn ensure_thumb(
     if textures.len() > 200 {
         textures.clear();
     }
-    let img = image::open(paths.thumb_path(file)).ok()?.to_rgba8();
+    let thumb_path = paths.thumb_path_checked(file)?;
+    let img = image::open(thumb_path).ok()?.to_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
     let tex = ctx.load_texture(format!("thumb-{file}"), color, egui::TextureOptions::LINEAR);

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui;
 use windows::Win32::Foundation::HWND;
 
+use crate::clipboard::win::RawCapture;
 use crate::paths::Paths;
 use crate::store::Core;
 use crate::winutil::hwnd_from_raw;
@@ -15,11 +16,16 @@ pub enum UiEvent {
     Quit,
 }
 
+pub struct CaptureJob {
+    pub raw: RawCapture,
+    pub source_app: Option<String>,
+}
+
 pub struct AppShared {
     pub paths: Paths,
     pub core: Mutex<Core>,
     pub events_tx: Sender<UiEvent>,
-    pub capture_tx: Sender<()>,
+    pub capture_tx: Sender<CaptureJob>,
     pub ctx: Mutex<Option<egui::Context>>,
     pub ui_visible: AtomicBool,
     pub paused: AtomicBool,
@@ -29,7 +35,7 @@ pub struct AppShared {
 }
 
 impl AppShared {
-    pub fn new(paths: Paths, core: Core, paused: bool) -> (Arc<Self>, Receiver<UiEvent>, Receiver<()>) {
+    pub fn new(paths: Paths, core: Core, paused: bool) -> (Arc<Self>, Receiver<UiEvent>, Receiver<CaptureJob>) {
         let (events_tx, events_rx) = mpsc::channel();
         let (capture_tx, capture_rx) = mpsc::channel();
         let shared = Arc::new(Self {
