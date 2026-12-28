@@ -11,8 +11,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, GetClipboardOwner, GetClipboardSequenceNumber,
-    RemoveClipboardFormatListener,
+    AddClipboardFormatListener, GetClipboardOwner, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -62,6 +61,156 @@ struct ListenerState {
 struct CaptureState {
     shared: Arc<AppShared>,
     state: Mutex<CaptureLoopState>,
+}
+
+#[cfg(test)]
+pub mod probe {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    static CAPTURED: AtomicU64 = AtomicU64::new(0);
+    static DUPLICATES: AtomicU64 = AtomicU64::new(0);
+    static BUSY: AtomicU64 = AtomicU64::new(0);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    static EXCLUDED: AtomicU64 = AtomicU64::new(0);
+    static SNAPSHOT_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static SNAPSHOT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static PUSH_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static PUSH_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static WORKER_JOBS: AtomicU64 = AtomicU64::new(0);
+    static WORKER_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static WORKER_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static READY: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct ProbeSnapshot {
+        pub notifications: u64,
+        pub attempts: u64,
+        pub captured: u64,
+        pub duplicates: u64,
+        pub busy: u64,
+        pub changed: u64,
+        pub skipped: u64,
+        pub excluded: u64,
+        pub snapshot_total_ns: u64,
+        pub snapshot_max_ns: u64,
+        pub push_total_ns: u64,
+        pub push_max_ns: u64,
+        pub worker_jobs: u64,
+        pub worker_total_ns: u64,
+        pub worker_max_ns: u64,
+    }
+
+    fn add_timing(total: &AtomicU64, max: &AtomicU64, ns: u64) {
+        total.fetch_add(ns, Ordering::Relaxed);
+        max.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    pub fn reset() {
+        for counter in [
+            &NOTIFICATIONS,
+            &ATTEMPTS,
+            &CAPTURED,
+            &DUPLICATES,
+            &BUSY,
+            &CHANGED,
+            &SKIPPED,
+            &EXCLUDED,
+            &SNAPSHOT_TOTAL_NS,
+            &SNAPSHOT_MAX_NS,
+            &PUSH_TOTAL_NS,
+            &PUSH_MAX_NS,
+            &WORKER_JOBS,
+            &WORKER_TOTAL_NS,
+            &WORKER_MAX_NS,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_ready() {
+        READY.store(true, Ordering::Release);
+    }
+
+    pub fn is_ready() -> bool {
+        READY.load(Ordering::Acquire)
+    }
+
+    pub fn notification() {
+        NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn attempt() {
+        ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn captured() {
+        CAPTURED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn duplicate() {
+        DUPLICATES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn busy() {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn changed() {
+        CHANGED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn skipped() {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn excluded() {
+        EXCLUDED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot_elapsed(duration: Duration) {
+        add_timing(
+            &SNAPSHOT_TOTAL_NS,
+            &SNAPSHOT_MAX_NS,
+            duration.as_nanos() as u64,
+        );
+    }
+
+    pub fn push_elapsed(duration: Duration) {
+        add_timing(&PUSH_TOTAL_NS, &PUSH_MAX_NS, duration.as_nanos() as u64);
+    }
+
+    pub fn worker_elapsed(duration: Duration) {
+        WORKER_JOBS.fetch_add(1, Ordering::Relaxed);
+        add_timing(
+            &WORKER_TOTAL_NS,
+            &WORKER_MAX_NS,
+            duration.as_nanos() as u64,
+        );
+    }
+
+    pub fn snapshot() -> ProbeSnapshot {
+        ProbeSnapshot {
+            notifications: NOTIFICATIONS.load(Ordering::Relaxed),
+            attempts: ATTEMPTS.load(Ordering::Relaxed),
+            captured: CAPTURED.load(Ordering::Relaxed),
+            duplicates: DUPLICATES.load(Ordering::Relaxed),
+            busy: BUSY.load(Ordering::Relaxed),
+            changed: CHANGED.load(Ordering::Relaxed),
+            skipped: SKIPPED.load(Ordering::Relaxed),
+            excluded: EXCLUDED.load(Ordering::Relaxed),
+            snapshot_total_ns: SNAPSHOT_TOTAL_NS.load(Ordering::Relaxed),
+            snapshot_max_ns: SNAPSHOT_MAX_NS.load(Ordering::Relaxed),
+            push_total_ns: PUSH_TOTAL_NS.load(Ordering::Relaxed),
+            push_max_ns: PUSH_MAX_NS.load(Ordering::Relaxed),
+            worker_jobs: WORKER_JOBS.load(Ordering::Relaxed),
+            worker_total_ns: WORKER_TOTAL_NS.load(Ordering::Relaxed),
+            worker_max_ns: WORKER_MAX_NS.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +268,8 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>) {
                 if shared.paused.load(Ordering::Relaxed) {
                     continue;
                 }
+                #[cfg(test)]
+                let worker_started = std::time::Instant::now();
                 if let Some(cap) =
                     crate::clipboard::win::finish_capture(job.raw, &shared.capture_config)
                 {
@@ -134,6 +285,8 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>) {
                         shared.request_repaint();
                     }
                 }
+                #[cfg(test)]
+                probe::worker_elapsed(worker_started.elapsed());
             }
         });
     if let Err(e) = spawned {
@@ -280,6 +433,8 @@ fn run_capture_listener(shared: Arc<AppShared>) -> Result<(), String> {
             let _ = DestroyWindow(hwnd);
             return Err(format!("AddClipboardFormatListener: {e}"));
         }
+        #[cfg(test)]
+        probe::mark_ready();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -298,11 +453,34 @@ unsafe fn reset_capture_retry(hwnd: HWND, state: &mut CaptureLoopState) {
     }
 }
 
+unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState) {
+    let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
+        log_line(&format!(
+            "clipboard unavailable or changing after {} retries; capture skipped",
+            state.retry_attempts
+        ));
+        state.retry_attempts = 0;
+        if state.retry_timer_active {
+            let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
+            state.retry_timer_active = false;
+        }
+    } else {
+        state.retry_attempts += 1;
+        if !state.retry_timer_active
+            && SetTimer(Some(hwnd), CAPTURE_RETRY_TIMER, CAPTURE_RETRY_DELAY_MS, None) != 0
+        {
+            state.retry_timer_active = true;
+        }
+    }
+}
+
 unsafe fn capture_attempt(hwnd: HWND) {
+    #[cfg(test)]
+    probe::attempt();
     let Some(st) = CAPTURE_STATE.get() else {
         return;
     };
-    let seq = GetClipboardSequenceNumber();
     let owner_is_ours = GetClipboardOwner()
         .map(|owner| {
             let raw = winutil::hwnd_raw(owner);
@@ -311,18 +489,12 @@ unsafe fn capture_attempt(hwnd: HWND) {
         })
         .unwrap_or(false);
 
-    {
+    if owner_is_ours || st.shared.paused.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        probe::skipped();
         let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
-        if owner_is_ours || state.last_handled_seq == Some(seq) {
-            state.last_handled_seq = Some(seq);
-            reset_capture_retry(hwnd, &mut state);
-            return;
-        }
-        if st.shared.paused.load(Ordering::Relaxed) {
-            state.last_handled_seq = Some(seq);
-            reset_capture_retry(hwnd, &mut state);
-            return;
-        }
+        reset_capture_retry(hwnd, &mut state);
+        return;
     }
 
     let cfg = &st.shared.capture_config;
@@ -336,50 +508,74 @@ unsafe fn capture_attempt(hwnd: HWND) {
             .any(|e| e.eq_ignore_ascii_case(name))
     });
     if excluded {
+        #[cfg(test)]
+        probe::excluded();
         let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.last_handled_seq = Some(seq);
         reset_capture_retry(hwnd, &mut state);
         return;
     }
 
-    match crate::clipboard::win::try_read_clipboard_raw(cfg) {
-        ClipboardRead::Captured(raw) => {
-            let pushed = st.shared.capture_queue.push(CaptureJob {
-                raw,
-                source_app: source,
-            });
-            if !pushed {
-                log_line("capture snapshot was rejected by queue limits");
+    let skip_seq = {
+        let state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_handled_seq
+    };
+    let read_result = {
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        let result = crate::clipboard::win::try_read_clipboard_raw(cfg, skip_seq);
+        #[cfg(test)]
+        probe::snapshot_elapsed(started.elapsed());
+        result
+    };
+    match read_result {
+        ClipboardRead::Captured { raw, seq } => {
+            {
+                let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.last_handled_seq == Some(seq) {
+                    #[cfg(test)]
+                    probe::duplicate();
+                    reset_capture_retry(hwnd, &mut state);
+                    return;
+                }
             }
+            #[cfg(test)]
+            probe::captured();
+            let push_result = {
+                #[cfg(test)]
+                let started = std::time::Instant::now();
+                let pushed = st.shared.capture_queue.push(CaptureJob {
+                    raw,
+                    source_app: source,
+                });
+                #[cfg(test)]
+                probe::push_elapsed(started.elapsed());
+                pushed
+            };
+            let _ = push_result;
             let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
             state.last_handled_seq = Some(seq);
             reset_capture_retry(hwnd, &mut state);
         }
-        ClipboardRead::Nothing => {
+        ClipboardRead::Nothing { seq } => {
             let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
             state.last_handled_seq = Some(seq);
+            reset_capture_retry(hwnd, &mut state);
+        }
+        ClipboardRead::Unchanged => {
+            #[cfg(test)]
+            probe::duplicate();
+            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
             reset_capture_retry(hwnd, &mut state);
         }
         ClipboardRead::Busy => {
-            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
-                log_line(&format!(
-                    "clipboard stayed busy after {} retries; capture skipped",
-                    state.retry_attempts
-                ));
-                state.retry_attempts = 0;
-                if state.retry_timer_active {
-                    let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
-                    state.retry_timer_active = false;
-                }
-            } else {
-                state.retry_attempts += 1;
-                if !state.retry_timer_active
-                    && SetTimer(Some(hwnd), CAPTURE_RETRY_TIMER, CAPTURE_RETRY_DELAY_MS, None) != 0
-                {
-                    state.retry_timer_active = true;
-                }
-            }
+            #[cfg(test)]
+            probe::busy();
+            schedule_capture_retry(hwnd, st);
+        }
+        ClipboardRead::Changed => {
+            #[cfg(test)]
+            probe::changed();
+            schedule_capture_retry(hwnd, st);
         }
     }
 }
@@ -392,6 +588,8 @@ unsafe extern "system" fn capture_wndproc(
 ) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            #[cfg(test)]
+            probe::notification();
             if let Some(st) = CAPTURE_STATE.get() {
                 let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.retry_attempts = 0;
@@ -836,5 +1034,212 @@ pub fn set_autostart(enabled: bool) {
             }
         }
         let _ = RegCloseKey(hkey);
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use windows::Win32::Foundation::HWND;
+
+    use crate::config::Config;
+    use crate::history::{ClipItem, ClipKind};
+    use crate::i18n::Lang;
+    use crate::paths::Paths;
+    use crate::shared::AppShared;
+    use crate::store::{Core, Store};
+
+    fn temp_paths(tag: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!(
+            "rustyclip_probe_{tag}_{}_{}",
+            std::process::id(),
+            crate::history::now_ms()
+        ));
+        let paths = Paths::from_root(root);
+        paths.ensure().unwrap();
+        paths
+    }
+
+    fn write_clipboard_text(text: &str) {
+        let item = ClipItem {
+            id: 0,
+            kind: ClipKind::Text,
+            hash: String::new(),
+            created_at: 0,
+            last_used_at: 0,
+            pinned: false,
+            source_app: None,
+            text: Some(Arc::from(text)),
+            image_file: None,
+            thumb_file: None,
+            files: Vec::new(),
+        };
+        crate::clipboard::win::set_clipboard(HWND::default(), &item, None, Lang::En)
+            .expect("write test clipboard text");
+    }
+
+    fn wait_ready(timeout: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if probe::is_ready() {
+                return true;
+            }
+            sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn shutdown_capture_listener() {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(w!("RustyClipCaptureWindow"), w!("rustyclip-capture")) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    #[ignore = "writes the real Windows clipboard; run with RustyClip stopped and the clipboard saved"]
+    fn rapid_clipboard_copy_probe() {
+        let paths = temp_paths("rapid");
+        let config = Config {
+            max_items: 5000,
+            max_age_days: 0,
+            max_text_kb: 1024,
+            excluded_processes: Vec::new(),
+            ..Config::default()
+        };
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, config, Vec::new());
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        spawn_capture_worker(shared.clone());
+        spawn_capture_listener(shared.clone());
+        assert!(wait_ready(Duration::from_secs(3)), "capture listener did not start");
+
+        for (name, count, period) in [
+            ("15ms", 100usize, Duration::from_millis(15)),
+            ("5ms", 500usize, Duration::from_millis(5)),
+            ("1ms", 1000usize, Duration::from_millis(1)),
+        ] {
+            probe::reset();
+            let prefix = format!("rapid-{name}-");
+            let mut write_times: HashMap<String, i64> = HashMap::new();
+            let mut write_instants = Vec::with_capacity(count);
+            let scenario_started = Instant::now();
+            let mut last_value = String::new();
+            for i in 0..count {
+                let target = scenario_started + period * i as u32;
+                let now = Instant::now();
+                if target > now {
+                    sleep(target - now);
+                }
+                let value = format!("{prefix}{i}");
+                write_clipboard_text(&value);
+                write_instants.push(Instant::now());
+                write_times.insert(value.clone(), crate::history::now_ms());
+                last_value = value;
+            }
+
+            let wait_started = Instant::now();
+            loop {
+                let found = {
+                    let core = shared.core.lock().unwrap();
+                    core.items
+                        .iter()
+                        .any(|item| item.text.as_deref() == Some(last_value.as_str()))
+                };
+                if found || wait_started.elapsed() > Duration::from_secs(5) {
+                    break;
+                }
+                sleep(Duration::from_millis(5));
+            }
+            sleep(Duration::from_millis(20));
+
+            let snapshot = probe::snapshot();
+            let captured_items: Vec<(String, i64)> = {
+                let core = shared.core.lock().unwrap();
+                core.items
+                    .iter()
+                    .filter_map(|item| {
+                        item.text
+                            .as_deref()
+                            .filter(|text| text.starts_with(&prefix))
+                            .map(|text| (text.to_string(), item.created_at))
+                    })
+                    .collect()
+            };
+            let mut latencies: Vec<i64> = Vec::new();
+            let mut captured = 0usize;
+            for (text, created_at) in &captured_items {
+                if let Some(write_ms) = write_times.get(text) {
+                    captured += 1;
+                    latencies.push((*created_at - *write_ms).max(0));
+                }
+            }
+            latencies.sort_unstable();
+            let avg_latency = if latencies.is_empty() {
+                0.0
+            } else {
+                latencies.iter().sum::<i64>() as f64 / latencies.len() as f64
+            };
+            let p95_latency = latencies
+                .get((latencies.len() * 95 / 100).min(latencies.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0);
+            let max_latency = latencies.last().copied().unwrap_or(0);
+            let actual_gap_ms = if write_instants.len() < 2 {
+                0.0
+            } else {
+                write_instants[write_instants.len() - 1].duration_since(write_instants[0])
+                    .as_secs_f64()
+                    * 1000.0
+                    / (write_instants.len() - 1) as f64
+            };
+            let snap_avg_us = if snapshot.attempts == 0 {
+                0.0
+            } else {
+                snapshot.snapshot_total_ns as f64 / snapshot.attempts as f64 / 1000.0
+            };
+            let push_avg_us = if snapshot.captured == 0 {
+                0.0
+            } else {
+                snapshot.push_total_ns as f64 / snapshot.captured as f64 / 1000.0
+            };
+            let worker_avg_ms = if snapshot.worker_jobs == 0 {
+                0.0
+            } else {
+                snapshot.worker_total_ns as f64 / snapshot.worker_jobs as f64 / 1_000_000.0
+            };
+            let qstats = shared.capture_queue.stats();
+            eprintln!(
+                "rapid {name}: sent={count} captured={captured} lost={} actual_gap_ms={actual_gap_ms:.3} end_to_end_ms avg={avg_latency:.2} p95={p95_latency} max={max_latency} | events notif={} attempts={} captured={} dup={} busy={} changed={} skipped={} excluded={} | snapshot avg_us={snap_avg_us:.1} max_ms={:.3} push avg_us={push_avg_us:.1} max_us={:.1} worker avg_ms={worker_avg_ms:.3} max_ms={:.3} | queue mem={}B peak_mem={}B spool_files={} spool={}B spilled={} dropped={}",
+                count - captured,
+                snapshot.notifications,
+                snapshot.attempts,
+                snapshot.captured,
+                snapshot.duplicates,
+                snapshot.busy,
+                snapshot.changed,
+                snapshot.skipped,
+                snapshot.excluded,
+                snapshot.snapshot_max_ns as f64 / 1_000_000.0,
+                snapshot.push_max_ns as f64 / 1000.0,
+                snapshot.worker_max_ns as f64 / 1_000_000.0,
+                qstats.memory_bytes,
+                qstats.peak_memory_bytes,
+                qstats.spool_files,
+                qstats.spool_bytes,
+                qstats.spilled_jobs,
+                qstats.dropped_jobs
+            );
+            assert!(captured > 0, "scenario {name}: captured nothing");
+        }
+
+        shutdown_capture_listener();
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

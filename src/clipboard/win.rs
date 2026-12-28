@@ -1,4 +1,5 @@
-﻿use std::thread::sleep;
+﻿use std::sync::Mutex;
+use std::thread::sleep;
 use std::time::Duration;
 
 use image::codecs::png::PngEncoder;
@@ -6,8 +7,8 @@ use image::{ImageEncoder, Rgba, RgbaImage};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
@@ -18,6 +19,10 @@ use crate::history::{ClipItem, ClipKind, Captured};
 use crate::i18n::Lang;
 
 const OPEN_RETRIES: u32 = 15;
+// Serializes clipboard open/close sections within this process. Windows
+// clipboard state is shared process-wide, so a capture read and a paste write
+// must not overlap on two threads of the same process.
+static CLIPBOARD_IO_LOCK: Mutex<()> = Mutex::new(());
 const THUMB_MAX_W: u32 = 320;
 const THUMB_MAX_H: u32 = 240;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
@@ -77,22 +82,40 @@ pub fn raw_capture_bytes(raw: &RawCapture) -> usize {
 
 #[derive(Debug)]
 pub enum ClipboardRead {
-    Captured(RawCapture),
+    Captured { raw: RawCapture, seq: u32 },
+    Nothing { seq: u32 },
+    Unchanged,
+    Changed,
     Busy,
-    Nothing,
 }
 
-/// One non-blocking attempt to snapshot the clipboard. The caller decides
-/// whether to retry later instead of sleeping inside a window procedure.
-pub fn try_read_clipboard_raw(cfg: &Config) -> ClipboardRead {
-    if unsafe { OpenClipboard(None) }.is_err() {
-        return ClipboardRead::Busy;
-    }
-    let result = unsafe { read_clipboard_raw_locked(cfg) };
-    let _ = unsafe { CloseClipboard() };
-    match result {
-        Some(raw) => ClipboardRead::Captured(raw),
-        None => ClipboardRead::Nothing,
+/// One non-blocking attempt to snapshot the clipboard. The sequence number is
+/// read immediately after opening the clipboard and checked again after the
+/// read so a snapshot is never bound to the wrong clipboard generation.
+pub fn try_read_clipboard_raw(cfg: &Config, skip_seq: Option<u32>) -> ClipboardRead {
+    let _io_guard = CLIPBOARD_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return ClipboardRead::Busy;
+        }
+        let seq_before = GetClipboardSequenceNumber();
+        if skip_seq == Some(seq_before) {
+            let _ = CloseClipboard();
+            return ClipboardRead::Unchanged;
+        }
+        let result = read_clipboard_raw_locked(cfg);
+        let seq_after = GetClipboardSequenceNumber();
+        let _ = CloseClipboard();
+        if seq_before != seq_after {
+            return ClipboardRead::Changed;
+        }
+        match result {
+            Some(raw) => ClipboardRead::Captured {
+                raw,
+                seq: seq_after,
+            },
+            None => ClipboardRead::Nothing { seq: seq_after },
+        }
     }
 }
 
@@ -658,6 +681,7 @@ pub fn set_clipboard(
         }
     };
 
+    let _io_guard = CLIPBOARD_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !open_clipboard_retry(Some(owner)) {
         free_prepared(&mut prepared);
         return Err(t.err_clipboard_busy.to_string());
@@ -956,6 +980,57 @@ mod tests {
         let decoded = image::load_from_memory(&cap.png.expect("png")).expect("png").to_rgba8();
         assert_eq!(decoded.dimensions(), img.dimensions());
         assert_eq!(decoded.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    #[ignore = "writes 10/50/100 MB images to the real Windows clipboard"]
+    fn large_image_capture_probe() {
+        use std::time::Instant;
+
+        let _guard = lock_clipboard();
+        let cfg = Config {
+            max_image_mb: 128,
+            ..Config::default()
+        };
+        for (label, width, height) in [
+            ("10MB", 2000u32, 1250u32),
+            ("50MB", 5000u32, 2500u32),
+            ("100MB", 5000u32, 5000u32),
+        ] {
+            let size = width as usize * height as usize * 4;
+            let mut dib = vec![0u8; 40 + size];
+            dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&(width as i32).to_le_bytes());
+            dib[8..12].copy_from_slice(&(height as i32).to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+            unsafe {
+                assert!(open_clipboard_retry(None));
+                EmptyClipboard().unwrap();
+                let hglobal = alloc_global_bytes(&dib).unwrap();
+                SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hglobal.0))).unwrap();
+                CloseClipboard().unwrap();
+            }
+            drop(dib);
+
+            let capture_started = Instant::now();
+            let read = try_read_clipboard_raw(&cfg, None);
+            let capture_time = capture_started.elapsed();
+            let raw = match read {
+                ClipboardRead::Captured { raw, .. } => raw,
+                other => panic!("{label}: capture failed: {other:?}"),
+            };
+            let raw_bytes = raw_capture_bytes(&raw);
+            let process_started = Instant::now();
+            let cap = finish_capture(raw, &cfg).expect("finish large image");
+            let process_time = process_started.elapsed();
+            eprintln!(
+                "large image {label}: clipboard_open_copy={capture_time:?} raw={raw_bytes}B decode_png_thumb={process_time:?} png={}B",
+                cap.png.as_ref().map(Vec::len).unwrap_or(0)
+            );
+            drop(cap);
+        }
     }
 
     #[test]
