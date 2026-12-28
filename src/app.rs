@@ -349,16 +349,16 @@ impl RustyClipApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, visible: &[usize]) -> Option<Action> {
-        let (escape, enter, up, down, pin, del) = ctx.input(|i| {
+        let (escape, enter, up, down) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::ArrowUp),
                 i.key_pressed(egui::Key::ArrowDown),
-                i.modifiers.command && i.key_pressed(egui::Key::P),
-                i.modifiers.command && i.key_pressed(egui::Key::Delete),
             )
         });
+        let pin = command_key_pressed(ctx, egui::Key::P);
+        let del = command_key_pressed(ctx, egui::Key::Delete);
         if escape {
             if self.view == View::Settings {
                 self.view = View::History;
@@ -878,6 +878,21 @@ impl eframe::App for RustyClipApp {
             self.do_action(ctx, act);
         }
     }
+}
+
+fn command_key_pressed(ctx: &egui::Context, key: egui::Key) -> bool {
+    ctx.input(|i| {
+        i.events.iter().any(|event| match event {
+            egui::Event::Key {
+                key: logical_key,
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } => modifiers.command && (*logical_key == key || *physical_key == Some(key)),
+            _ => false,
+        })
+    })
 }
 
 fn autostart_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> bool {
