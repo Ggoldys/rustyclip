@@ -44,6 +44,7 @@ pub struct Strings {
     pub err_spawn_listener: &'static str,
     pub err_hotkey_register: &'static str,
     pub err_hotkey_hint: &'static str,
+    pub err_clipboard_write: &'static str,
 }
 
 static RU: Strings = Strings {
@@ -86,6 +87,7 @@ static RU: Strings = Strings {
     err_spawn_listener: "Не удалось запустить поток обработки буфера и горячей клавиши",
     err_hotkey_register: "Не удалось зарегистрировать горячую клавишу",
     err_hotkey_hint: "Возможно, она уже занята другой программой. Измените hotkey в config.toml и перезапустите rustyclip или открывайте историю через меню трея.",
+    err_clipboard_write: "Не удалось записать данные в буфер обмена",
 };
 
 static EN: Strings = Strings {
@@ -128,6 +130,7 @@ static EN: Strings = Strings {
     err_spawn_listener: "Failed to start the clipboard and hotkey listener thread",
     err_hotkey_register: "Failed to register the global hotkey",
     err_hotkey_hint: "It may already be used by another app. Change hotkey in config.toml and restart rustyclip, or open the history from the tray menu.",
+    err_clipboard_write: "Failed to write data to the clipboard",
 };
 
 impl Lang {

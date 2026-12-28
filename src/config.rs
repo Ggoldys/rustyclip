@@ -74,7 +74,7 @@ impl Config {
         self.max_items = self.max_items.clamp(1, 100_000);
         self.max_age_days = self.max_age_days.min(36_500);
         self.max_text_kb = self.max_text_kb.clamp(1, 65_536);
-        self.max_image_mb = self.max_image_mb.clamp(1, 4_096);
+        self.max_image_mb = self.max_image_mb.clamp(1, 128);
         self.max_files = self.max_files.clamp(1, 100_000);
         if parse_hotkey(&self.hotkey).is_none() {
             self.hotkey = Config::default().hotkey;
@@ -222,6 +222,12 @@ mod tests {
         assert_eq!(cfg.max_age_days, 36_500);
         assert_eq!(cfg.max_text_kb, 65_536);
         assert_eq!(cfg.max_image_mb, 1);
+        let big_image = Config {
+            max_image_mb: usize::MAX,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(big_image.max_image_mb, 128);
         assert_eq!(cfg.max_files, 1);
         assert_eq!(cfg.hotkey, "Ctrl+Shift+V");
         assert_eq!(cfg.language, "en");

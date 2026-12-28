@@ -20,6 +20,7 @@ use crate::i18n::Lang;
 const OPEN_RETRIES: u32 = 15;
 const THUMB_MAX_W: u32 = 320;
 const THUMB_MAX_H: u32 = 240;
+const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 
 fn open_clipboard_retry(hwnd: Option<HWND>) -> bool {
     for _ in 0..OPEN_RETRIES {
@@ -100,35 +101,37 @@ unsafe fn read_clipboard_locked(cfg: &Config) -> Option<Captured> {
         }
     }
 
-    let image_format = if is_format_available(CF_DIBV5.0 as u32) {
-        CF_DIBV5.0 as u32
-    } else if is_format_available(CF_DIB.0 as u32) {
-        CF_DIB.0 as u32
-    } else {
-        0
-    };
-    if image_format != 0 {
-        if let Ok(handle) = GetClipboardData(image_format) {
-            let hglobal = HGLOBAL(handle.0);
-            let ptr = GlobalLock(hglobal);
-            if !ptr.is_null() {
-                let size = GlobalSize(hglobal);
-                if size > 0 && size <= max_image_bytes {
-                    let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
-                    let _ = GlobalUnlock(hglobal);
-                    if let Some(rgba) = decode_dib(&bytes) {
-                        if let Some((png, thumb)) = encode_pngs(&rgba, max_image_bytes) {
-                            return Some(Captured {
-                                kind: ClipKind::Image,
-                                text: None,
-                                png: Some(png),
-                                thumb_png: Some(thumb),
-                                files: Vec::new(),
-                            });
-                        }
-                    }
-                } else {
-                    let _ = GlobalUnlock(hglobal);
+    // Try CF_DIBV5 first, then fall back to CF_DIB if the V5 data is corrupt
+    // or rejected by the limits.
+    for image_format in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
+        if !is_format_available(image_format) {
+            continue;
+        }
+        let Ok(handle) = GetClipboardData(image_format) else {
+            continue;
+        };
+        let hglobal = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hglobal);
+        if ptr.is_null() {
+            continue;
+        }
+        let size = GlobalSize(hglobal);
+        let bytes = if size > 0 && size <= max_image_bytes {
+            Some(std::slice::from_raw_parts(ptr as *const u8, size).to_vec())
+        } else {
+            None
+        };
+        let _ = GlobalUnlock(hglobal);
+        if let Some(bytes) = bytes {
+            if let Some(rgba) = decode_dib(&bytes) {
+                if let Some((png, thumb)) = encode_pngs(&rgba, max_image_bytes) {
+                    return Some(Captured {
+                        kind: ClipKind::Image,
+                        text: None,
+                        png: Some(png),
+                        thumb_png: Some(thumb),
+                        files: Vec::new(),
+                    });
                 }
             }
         }
@@ -239,6 +242,9 @@ pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
     }
     let top_down = height_raw < 0;
     let height = height_raw.unsigned_abs();
+    if (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS {
+        return None;
+    }
     let bpp = read_u16(bytes, 14)?;
     let compression = read_u32(bytes, 16)?;
     const BI_RGB: u32 = 0;
@@ -327,24 +333,22 @@ unsafe fn alloc_global_bytes(bytes: &[u8]) -> Result<HGLOBAL, String> {
     Ok(hglobal)
 }
 
-unsafe fn set_format(fmt: u32, bytes: &[u8]) -> Result<(), String> {
-    let hglobal = alloc_global_bytes(bytes)?;
-    match SetClipboardData(fmt, Some(HANDLE(hglobal.0))) {
-        Ok(_) => Ok(()),
-        Err(e) => {
+fn free_prepared(prepared: &mut Vec<(u32, HGLOBAL)>) {
+    for (_, hglobal) in prepared.drain(..) {
+        unsafe {
             let _ = GlobalFree(Some(hglobal));
-            Err(format!("SetClipboardData({fmt}): {e}"))
         }
     }
 }
 
-fn set_unicode_text(text: &str) -> Result<(), String> {
+fn prepare_unicode_text(text: &str) -> Result<Vec<(u32, HGLOBAL)>, String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
-    unsafe { set_format(CF_UNICODETEXT.0 as u32, bytes) }
+    let hglobal = unsafe { alloc_global_bytes(bytes) }?;
+    Ok(vec![(CF_UNICODETEXT.0 as u32, hglobal)])
 }
 
-fn set_hdrop(files: &[String]) -> Result<(), String> {
+fn prepare_hdrop(files: &[String]) -> Result<Vec<(u32, HGLOBAL)>, String> {
     #[repr(C)]
     struct DropFiles {
         p_files: u32,
@@ -372,7 +376,8 @@ fn set_hdrop(files: &[String]) -> Result<(), String> {
     for unit in wide {
         bytes.extend_from_slice(&unit.to_le_bytes());
     }
-    unsafe { set_format(CF_HDROP.0 as u32, &bytes) }
+    let hglobal = unsafe { alloc_global_bytes(&bytes) }?;
+    Ok(vec![(CF_HDROP.0 as u32, hglobal)])
 }
 
 fn build_dib_formats(img: &RgbaImage) -> (Vec<u8>, Vec<u8>) {
@@ -417,39 +422,36 @@ fn build_dib_formats(img: &RgbaImage) -> (Vec<u8>, Vec<u8>) {
     (v5, dib)
 }
 
-fn set_dib_image(png: &[u8], lang: Lang) -> Result<(), String> {
+fn prepare_image(png: &[u8], lang: Lang) -> Result<Vec<(u32, HGLOBAL)>, String> {
     let t = lang.strings();
     let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
         .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?
         .to_rgba8();
     let (v5, dib) = build_dib_formats(&img);
-
-    let mut ok_any = false;
-    let mut last_err = String::new();
-    for (fmt, data) in [
-        (CF_DIBV5.0 as u32, &v5),
-        (CF_DIB.0 as u32, &dib),
-    ] {
-        match unsafe { set_format(fmt, data) } {
-            Ok(()) => ok_any = true,
-            Err(e) => last_err = e,
-        }
-    }
     let png_fmt = register_format(windows::core::w!("PNG"));
-    if png_fmt != 0 {
-        match unsafe { set_format(png_fmt, png) } {
-            Ok(()) => ok_any = true,
+
+    let mut prepared = Vec::new();
+    let mut last_err = String::new();
+    let mut add = |fmt: u32, data: &[u8]| {
+        if fmt == 0 {
+            return;
+        }
+        match unsafe { alloc_global_bytes(data) } {
+            Ok(hglobal) => prepared.push((fmt, hglobal)),
             Err(e) => last_err = e,
         }
-    }
-    if ok_any {
-        Ok(())
-    } else {
+    };
+    add(CF_DIBV5.0 as u32, &v5);
+    add(CF_DIB.0 as u32, &dib);
+    add(png_fmt, png);
+    if prepared.is_empty() {
         Err(if last_err.is_empty() {
             t.err_image_write.to_string()
         } else {
             last_err
         })
+    } else {
+        Ok(prepared)
     }
 }
 
@@ -460,40 +462,72 @@ pub fn set_clipboard(
     lang: Lang,
 ) -> Result<(), String> {
     let t = lang.strings();
+
+    // Prepare and allocate everything before opening/emptying the clipboard so
+    // conversion or memory failures leave the old clipboard contents intact.
+    let mut prepared = match item.kind {
+        ClipKind::Text => {
+            let text = item.text.as_deref().unwrap_or("");
+            if text.is_empty() {
+                return Err(t.err_empty_text.to_string());
+            }
+            prepare_unicode_text(text)?
+        }
+        ClipKind::Files => {
+            if item.files.is_empty() {
+                return Err(t.err_empty_files.to_string());
+            }
+            prepare_hdrop(&item.files)?
+        }
+        ClipKind::Image => {
+            let png = image_png.ok_or_else(|| t.err_image_unavailable.to_string())?;
+            prepare_image(png, lang)?
+        }
+    };
+
     if !open_clipboard_retry(Some(owner)) {
+        free_prepared(&mut prepared);
         return Err(t.err_clipboard_busy.to_string());
     }
     let result = (|| -> Result<(), String> {
         unsafe { EmptyClipboard() }
             .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?;
-        match item.kind {
-            ClipKind::Text => {
-                let text = item.text.as_deref().unwrap_or("");
-                if text.is_empty() {
-                    return Err(t.err_empty_text.to_string());
+        let mut ok_any = false;
+        let mut last_err = String::new();
+        for (fmt, hglobal) in prepared.drain(..) {
+            match unsafe { SetClipboardData(fmt, Some(HANDLE(hglobal.0))) } {
+                Ok(_) => ok_any = true,
+                Err(e) => {
+                    unsafe {
+                        let _ = GlobalFree(Some(hglobal));
+                    }
+                    last_err = format!("SetClipboardData({fmt}): {e}");
                 }
-                set_unicode_text(text)
             }
-            ClipKind::Files => {
-                if item.files.is_empty() {
-                    return Err(t.err_empty_files.to_string());
-                }
-                set_hdrop(&item.files)
-            }
-            ClipKind::Image => {
-                let png = image_png.ok_or_else(|| t.err_image_unavailable.to_string())?;
-                set_dib_image(png, lang)
-            }
+        }
+        if ok_any {
+            Ok(())
+        } else if last_err.is_empty() {
+            Err(t.err_clipboard_write.to_string())
+        } else {
+            Err(last_err)
         }
     })();
     let _ = unsafe { CloseClipboard() };
+    free_prepared(&mut prepared);
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, MutexGuard};
+
+    static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_clipboard() -> MutexGuard<'static, ()> {
+        CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn v5_header(w: i32, h: i32, bpp: u16, compression: u32) -> Vec<u8> {
         let mut bytes = vec![0u8; 124];
@@ -570,6 +604,13 @@ mod tests {
     }
 
     #[test]
+    fn rejects_too_many_pixels() {
+        // 8000 x 6000 = 48 MP, above the 40 MP decode limit.
+        let bytes = v5_header(8000, 6000, 32, 3);
+        assert!(decode_dib(&bytes).is_none());
+    }
+
+    #[test]
     fn extracts_scaled_channels() {
         assert_eq!(extract_channel(0xFF0000, 0x00FF0000), 255);
         assert_eq!(extract_channel(0x00FF00, 0x00FF0000), 0);
@@ -620,6 +661,7 @@ mod tests {
     #[test]
     #[ignore = "modifies the real Windows clipboard"]
     fn clipboard_roundtrip_text_image_files() {
+        let _guard = lock_clipboard();
         let cfg = Config::default();
         let owner = HWND::default();
 
@@ -670,5 +712,49 @@ mod tests {
         let cap = read_clipboard(&cfg).expect("captured files");
         assert_eq!(cap.kind, ClipKind::Files);
         assert_eq!(cap.files, files);
+    }
+
+    #[test]
+    #[ignore = "modifies the real Windows clipboard"]
+    fn falls_back_to_cf_dib_when_cf_dibv5_is_corrupt() {
+        let _guard = lock_clipboard();
+        let img = RgbaImage::from_fn(4, 2, |x, y| {
+            Rgba([(x * 40) as u8, (y * 80) as u8, 100, 255])
+        });
+        let (_, dib) = build_dib_formats(&img);
+
+        unsafe {
+            assert!(open_clipboard_retry(None));
+            EmptyClipboard().unwrap();
+            let corrupt = alloc_global_bytes(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+            SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(corrupt.0))).unwrap();
+            let valid = alloc_global_bytes(&dib).unwrap();
+            SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(valid.0))).unwrap();
+            CloseClipboard().unwrap();
+        }
+
+        let cap = read_clipboard(&Config::default()).expect("fallback to CF_DIB");
+        assert_eq!(cap.kind, ClipKind::Image);
+        let decoded = image::load_from_memory(&cap.png.expect("png")).expect("png").to_rgba8();
+        assert_eq!(decoded.dimensions(), img.dimensions());
+        assert_eq!(decoded.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    #[ignore = "modifies the real Windows clipboard"]
+    fn failed_image_prepare_keeps_previous_clipboard() {
+        let _guard = lock_clipboard();
+        let cfg = Config::default();
+        let owner = HWND::default();
+        let text_item = sample_item(ClipKind::Text, Some("keep me"), Vec::new());
+        set_clipboard(owner, &text_item, None, Lang::Ru).expect("set text");
+
+        let img_item = sample_item(ClipKind::Image, None, Vec::new());
+        let err = set_clipboard(owner, &img_item, Some(b"not a png"), Lang::Ru);
+        assert!(err.is_err());
+
+        let cap = read_clipboard(&cfg).expect("previous clipboard content must survive");
+        assert_eq!(cap.kind, ClipKind::Text);
+        assert_eq!(cap.text.as_deref(), Some("keep me"));
     }
 }
