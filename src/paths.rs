@@ -9,6 +9,7 @@ pub struct Paths {
     pub db: PathBuf,
     pub images: PathBuf,
     pub thumbs: PathBuf,
+    pub queue: PathBuf,
     pub log: PathBuf,
 }
 
@@ -25,6 +26,7 @@ impl Paths {
     pub fn from_root(root: PathBuf) -> Self {
         let images = root.join("images");
         let thumbs = root.join("thumbs");
+        let queue = root.join("capture_queue");
         let config = root.join("config.toml");
         let db = root.join("history.db");
         let log = root.join("rustyclip.log");
@@ -34,6 +36,7 @@ impl Paths {
             db,
             images,
             thumbs,
+            queue,
             log,
         }
     }
@@ -42,7 +45,17 @@ impl Paths {
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(&self.images)?;
         fs::create_dir_all(&self.thumbs)?;
+        fs::create_dir_all(&self.queue)?;
         Ok(())
+    }
+
+    pub fn clear_spool(&self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.queue) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        fs::create_dir_all(&self.queue)
     }
 
     pub fn image_path(&self, name: &str) -> PathBuf {

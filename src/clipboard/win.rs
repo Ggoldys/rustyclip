@@ -22,6 +22,7 @@ const THUMB_MAX_W: u32 = 320;
 const THUMB_MAX_H: u32 = 240;
 const MAX_IMAGE_PIXELS: u64 = 40_000_000;
 pub const MAX_IMAGE_FILE_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_RAW_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Reads PNG dimensions from the IHDR chunk without decoding pixels.
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -62,12 +63,46 @@ pub enum RawCapture {
     Image(Vec<Vec<u8>>),
 }
 
+pub fn raw_capture_bytes(raw: &RawCapture) -> usize {
+    match raw {
+        RawCapture::Text(text) => text.len(),
+        RawCapture::Files(files) => files
+            .iter()
+            .fold(0usize, |total, path| total.saturating_add(path.len())),
+        RawCapture::Image(candidates) => candidates
+            .iter()
+            .fold(0usize, |total, bytes| total.saturating_add(bytes.len())),
+    }
+}
+
+#[derive(Debug)]
+pub enum ClipboardRead {
+    Captured(RawCapture),
+    Busy,
+    Nothing,
+}
+
+/// One non-blocking attempt to snapshot the clipboard. The caller decides
+/// whether to retry later instead of sleeping inside a window procedure.
+pub fn try_read_clipboard_raw(cfg: &Config) -> ClipboardRead {
+    if unsafe { OpenClipboard(None) }.is_err() {
+        return ClipboardRead::Busy;
+    }
+    let result = unsafe { read_clipboard_raw_locked(cfg) };
+    let _ = unsafe { CloseClipboard() };
+    match result {
+        Some(raw) => ClipboardRead::Captured(raw),
+        None => ClipboardRead::Nothing,
+    }
+}
+
 #[cfg(test)]
 pub fn read_clipboard(cfg: &Config) -> Option<Captured> {
     let raw = read_clipboard_raw(cfg)?;
     finish_capture(raw, cfg)
 }
 
+#[cfg(test)]
 pub fn read_clipboard_raw(cfg: &Config) -> Option<RawCapture> {
     if !open_clipboard_retry(None) {
         return None;
@@ -145,7 +180,10 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
         }
     }
 
-    let max_image_bytes = cfg.max_image_mb.saturating_mul(1024 * 1024).max(1024 * 1024);
+    let max_image_bytes = cfg
+        .max_image_mb
+        .saturating_mul(1024 * 1024)
+        .clamp(1024 * 1024, MAX_RAW_CAPTURE_BYTES);
 
     if is_format_available(CF_HDROP.0 as u32) {
         if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
@@ -153,6 +191,7 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
             let count = DragQueryFileW(hdrop, u32::MAX, None);
             if count > 0 {
                 let mut files = Vec::new();
+                let mut total_bytes = 0usize;
                 for i in 0..count.min(cfg.max_files as u32) {
                     let len = DragQueryFileW(hdrop, i, None) as usize;
                     if len == 0 {
@@ -161,7 +200,12 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
                     let mut buf = vec![0u16; len + 1];
                     let n = DragQueryFileW(hdrop, i, Some(&mut buf));
                     if n > 0 {
-                        files.push(String::from_utf16_lossy(&buf[..n as usize]));
+                        let path = String::from_utf16_lossy(&buf[..n as usize]);
+                        total_bytes = total_bytes.saturating_add(path.len());
+                        if total_bytes > MAX_RAW_CAPTURE_BYTES {
+                            return None;
+                        }
+                        files.push(path);
                     }
                 }
                 if !files.is_empty() {
@@ -171,8 +215,8 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
         }
     }
 
-    // Snapshot every available DIB format; decoding happens later in the worker.
-    let mut image_candidates: Vec<Vec<u8>> = Vec::new();
+    // Copy a single structurally valid DIB. The V5 format is preferred, with
+    // CF_DIB as fallback only when V5 is missing or corrupt.
     for image_format in [CF_DIBV5.0 as u32, CF_DIB.0 as u32] {
         if !is_format_available(image_format) {
             continue;
@@ -186,13 +230,20 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
             continue;
         }
         let size = GlobalSize(hglobal);
-        if size > 0 && size <= max_image_bytes {
-            image_candidates.push(std::slice::from_raw_parts(ptr as *const u8, size).to_vec());
-        }
+        let selected = if size > 0 && size <= max_image_bytes {
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+            if dib_layout(bytes).is_some() {
+                Some(bytes.to_vec())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let _ = GlobalUnlock(hglobal);
-    }
-    if !image_candidates.is_empty() {
-        return Some(RawCapture::Image(image_candidates));
+        if let Some(bytes) = selected {
+            return Some(RawCapture::Image(vec![bytes]));
+        }
     }
 
     if is_format_available(CF_UNICODETEXT.0 as u32) {
@@ -201,7 +252,10 @@ unsafe fn read_clipboard_raw_locked(cfg: &Config) -> Option<RawCapture> {
             let ptr = GlobalLock(hglobal) as *const u16;
             if !ptr.is_null() {
                 let total_units = (GlobalSize(hglobal) / 2) as usize;
-                let max_text_bytes = cfg.max_text_kb.saturating_mul(1024);
+                let max_text_bytes = cfg
+                    .max_text_kb
+                    .saturating_mul(1024)
+                    .min(MAX_RAW_CAPTURE_BYTES);
                 // Limit the scan: a huge clipboard text must not be converted at all.
                 let hard_cap = max_text_bytes.saturating_add(1);
                 let scan_limit = total_units.min(hard_cap);
@@ -282,7 +336,24 @@ fn extract_channel(px: u32, mask: u32) -> u8 {
     }
 }
 
-pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
+struct DibLayout {
+    width: usize,
+    height: usize,
+    top_down: bool,
+    bpp: u16,
+    compression: u32,
+    rmask: u32,
+    gmask: u32,
+    bmask: u32,
+    amask: u32,
+    data_offset: usize,
+    stride: usize,
+}
+
+fn dib_layout(bytes: &[u8]) -> Option<DibLayout> {
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
     let header_size = read_u32(bytes, 0)? as usize;
     if header_size < 40 || bytes.len() < header_size {
         return None;
@@ -299,8 +370,12 @@ pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
     }
     let bpp = read_u16(bytes, 14)?;
     let compression = read_u32(bytes, 16)?;
-    const BI_RGB: u32 = 0;
-    const BI_BITFIELDS: u32 = 3;
+    match (bpp, compression) {
+        (32, c) if c == BI_RGB || c == BI_BITFIELDS => {}
+        (24, BI_RGB) => {}
+        (16, BI_BITFIELDS) => {}
+        _ => return None,
+    }
 
     let mut rmask = 0u32;
     let mut gmask = 0u32;
@@ -324,31 +399,61 @@ pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
         data_offset = 52;
     }
 
-    let stride = (width as usize * bpp as usize).div_ceil(32) * 4;
+    let width = width as usize;
+    let height = height as usize;
+    let stride = (width * bpp as usize).div_ceil(32) * 4;
     let data = bytes.get(data_offset..)?;
-    if data.len() < stride.checked_mul(height as usize)? {
+    if data.len() < stride.checked_mul(height)? {
         return None;
     }
+    Some(DibLayout {
+        width,
+        height,
+        top_down,
+        bpp,
+        compression,
+        rmask,
+        gmask,
+        bmask,
+        amask,
+        data_offset,
+        stride,
+    })
+}
 
-    let mut img = RgbaImage::new(width as u32, height);
-    for y in 0..height as usize {
-        let src_row = if top_down { y } else { height as usize - 1 - y };
-        let row = &data[src_row * stride..src_row * stride + stride];
-        for x in 0..width as usize {
-            let (r, g, b, a) = match (bpp, compression) {
+pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+    let layout = dib_layout(bytes)?;
+    let data = &bytes[layout.data_offset..];
+    let mut img = RgbaImage::new(layout.width as u32, layout.height as u32);
+    for y in 0..layout.height {
+        let src_row = if layout.top_down {
+            y
+        } else {
+            layout.height - 1 - y
+        };
+        let row = &data[src_row * layout.stride..src_row * layout.stride + layout.stride];
+        for x in 0..layout.width {
+            let (r, g, b, a) = match (layout.bpp, layout.compression) {
                 (32, c) if c == BI_RGB || c == BI_BITFIELDS => {
                     let px = read_u32(row, x * 4)?;
-                    let use_masks = c == BI_BITFIELDS || (rmask | gmask | bmask) != 0;
+                    let use_masks = c == BI_BITFIELDS
+                        || (layout.rmask | layout.gmask | layout.bmask) != 0;
                     let (r, g, b) = if use_masks {
                         (
-                            extract_channel(px, rmask),
-                            extract_channel(px, gmask),
-                            extract_channel(px, bmask),
+                            extract_channel(px, layout.rmask),
+                            extract_channel(px, layout.gmask),
+                            extract_channel(px, layout.bmask),
                         )
                     } else {
                         (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8)
                     };
-                    let a = if amask != 0 { extract_channel(px, amask) } else { 255 };
+                    let a = if layout.amask != 0 {
+                        extract_channel(px, layout.amask)
+                    } else {
+                        255
+                    };
                     (r, g, b, a)
                 }
                 (24, c) if c == BI_RGB => {
@@ -357,11 +462,15 @@ pub fn decode_dib(bytes: &[u8]) -> Option<RgbaImage> {
                 }
                 (16, c) if c == BI_BITFIELDS => {
                     let px = read_u16(row, x * 2)? as u32;
-                    let a = if amask != 0 { extract_channel(px, amask) } else { 255 };
+                    let a = if layout.amask != 0 {
+                        extract_channel(px, layout.amask)
+                    } else {
+                        255
+                    };
                     (
-                        extract_channel(px, rmask),
-                        extract_channel(px, gmask),
-                        extract_channel(px, bmask),
+                        extract_channel(px, layout.rmask),
+                        extract_channel(px, layout.gmask),
+                        extract_channel(px, layout.bmask),
                         a,
                     )
                 }
@@ -612,6 +721,18 @@ mod tests {
         bad_chunk[12] = b'X';
         assert_eq!(png_dimensions(&bad_chunk), None);
         assert_eq!(png_dimensions(&[0u8; 23]), None);
+    }
+
+    #[test]
+    fn dib_layout_rejects_corrupt_and_accepts_generated_headers() {
+        let img = RgbaImage::from_pixel(2, 1, Rgba([1, 2, 3, 4]));
+        let (v5, dib) = build_dib_formats(&img);
+        assert!(dib_layout(&v5).is_some());
+        assert!(dib_layout(&dib).is_some());
+        assert!(dib_layout(&[1, 2, 3, 4, 5, 6, 7, 8]).is_none());
+        let mut bad_bpp = v5;
+        bad_bpp[14] = 7;
+        assert!(dib_layout(&bad_bpp).is_none());
     }
 
     #[test]

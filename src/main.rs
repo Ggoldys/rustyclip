@@ -72,6 +72,9 @@ fn main() {
         platform::signal_existing_show();
         return;
     }
+    if let Err(e) = paths.clear_spool() {
+        platform::log_line(&format!("cannot clear capture spool: {e}"));
+    }
 
     let config = config::Config::load_or_create(&paths.config);
     let paused = config.start_paused;
@@ -94,6 +97,7 @@ fn main() {
     core.prune_on_startup(&paths);
     let (shared, events_rx, paste_rx) = shared::AppShared::new(paths, core, paused);
     platform::spawn_capture_worker(shared.clone());
+    platform::spawn_capture_listener(shared.clone());
 
     let shared_for_app = shared.clone();
     let creator = move |cc: &eframe::CreationContext<'_>| -> Result<

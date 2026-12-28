@@ -1,16 +1,19 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT,
-    WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM,
+    LRESULT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::System::DataExchange::{ChangeClipboardChain, GetClipboardOwner, SetClipboardViewer};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, GetClipboardOwner, GetClipboardSequenceNumber,
+    RemoveClipboardFormatListener,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -24,6 +27,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::clipboard::win::ClipboardRead;
 use crate::history::{ClipItem, ClipKind};
 use crate::i18n::Lang;
 use crate::shared::{AppShared, CaptureJob, PasteDone, UiEvent};
@@ -31,6 +35,8 @@ use crate::winutil;
 
 const CLASS_NAME: &str = "RustyClipListenerWindow";
 const WINDOW_TITLE: &str = "rustyclip-listener";
+const CAPTURE_CLASS_NAME: &str = "RustyClipCaptureWindow";
+const CAPTURE_WINDOW_TITLE: &str = "rustyclip-capture";
 const UI_WINDOW_TITLE: &str = "rustyclip";
 const HOTKEY_ID: i32 = 1;
 const WM_TRAY: u32 = WM_APP + 1;
@@ -40,15 +46,29 @@ const MENU_PAUSE: usize = 1002;
 const MENU_AUTOSTART: usize = 1003;
 const MENU_CONFIG: usize = 1004;
 const MENU_EXIT: usize = 1005;
-const VIEWER_FORWARD_TIMEOUT_MS: u32 = 500;
+const CAPTURE_RETRY_TIMER: usize = 1;
+const CAPTURE_RETRY_DELAY_MS: u32 = 5;
+const CAPTURE_MAX_RETRY_ATTEMPTS: u32 = 40;
 static STATE: OnceLock<Arc<ListenerState>> = OnceLock::new();
+static CAPTURE_STATE: OnceLock<Arc<CaptureState>> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 
 struct ListenerState {
     shared: Arc<AppShared>,
     hotkey_label: String,
-    next_viewer: AtomicIsize,
+}
+
+struct CaptureState {
+    shared: Arc<AppShared>,
+    state: Mutex<CaptureLoopState>,
+}
+
+#[derive(Default)]
+struct CaptureLoopState {
+    last_handled_seq: Option<u32>,
+    retry_attempts: u32,
+    retry_timer_active: bool,
 }
 
 pub fn log_line(msg: &str) {
@@ -99,11 +119,9 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>) {
                 if shared.paused.load(Ordering::Relaxed) {
                     continue;
                 }
-                let cfg = {
-                    let core = shared.core.lock().unwrap();
-                    core.config.clone()
-                };
-                if let Some(cap) = crate::clipboard::win::finish_capture(job.raw, &cfg) {
+                if let Some(cap) =
+                    crate::clipboard::win::finish_capture(job.raw, &shared.capture_config)
+                {
                     let kind = cap.kind;
                     let res = {
                         let mut core = shared.core.lock().unwrap();
@@ -190,19 +208,216 @@ pub fn spawn_paste_prepare(
         .map_err(|e| e.to_string())
 }
 
-unsafe fn forward_to_next_viewer(next_raw: isize, msg: u32, wparam: WPARAM, lparam: LPARAM) {
-    if next_raw == 0 {
+pub fn spawn_capture_listener(shared: Arc<AppShared>) {
+    let shared_for_msg = shared.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rustyclip-clipboard".to_string())
+        .spawn(move || {
+            if let Err(e) = run_capture_listener(shared) {
+                log_line(&format!("clipboard capture listener failed: {e}"));
+            }
+        });
+    if let Err(e) = spawned {
+        let msg = {
+            let lang = shared_for_msg
+                .core
+                .lock()
+                .map(|core| core.config.lang())
+                .unwrap_or(Lang::Ru);
+            lang.strings().err_spawn_capture
+        };
+        report_spawn_failure(msg, &e);
+    }
+}
+
+fn run_capture_listener(shared: Arc<AppShared>) -> Result<(), String> {
+    unsafe {
+        let hmodule = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        let hinstance = HINSTANCE(hmodule.0);
+        let class_w = winutil::to_wide(CAPTURE_CLASS_NAME);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(capture_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: HICON::default(),
+            hCursor: HCURSOR::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(class_w.as_ptr()),
+            hIconSm: HICON::default(),
+        };
+        let atom = RegisterClassExW(&wc);
+        if atom == 0 {
+            return Err(format!("RegisterClassExW failed: {:?}", GetLastError()));
+        }
+
+        let title_w = winutil::to_wide(CAPTURE_WINDOW_TITLE);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .map_err(|e| format!("CreateWindowExW: {e}"))?;
+
+        let state = Arc::new(CaptureState {
+            shared,
+            state: Mutex::new(CaptureLoopState::default()),
+        });
+        let _ = CAPTURE_STATE.set(state);
+        if let Err(e) = AddClipboardFormatListener(hwnd) {
+            let _ = DestroyWindow(hwnd);
+            return Err(format!("AddClipboardFormatListener: {e}"));
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn reset_capture_retry(hwnd: HWND, state: &mut CaptureLoopState) {
+    state.retry_attempts = 0;
+    if state.retry_timer_active {
+        let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
+        state.retry_timer_active = false;
+    }
+}
+
+unsafe fn capture_attempt(hwnd: HWND) {
+    let Some(st) = CAPTURE_STATE.get() else {
+        return;
+    };
+    let seq = GetClipboardSequenceNumber();
+    let owner_is_ours = GetClipboardOwner()
+        .map(|owner| {
+            let raw = winutil::hwnd_raw(owner);
+            raw != 0
+                && (raw == st.shared.listener_hwnd.load(Ordering::Relaxed) || owner == hwnd)
+        })
+        .unwrap_or(false);
+
+    {
+        let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        if owner_is_ours || state.last_handled_seq == Some(seq) {
+            state.last_handled_seq = Some(seq);
+            reset_capture_retry(hwnd, &mut state);
+            return;
+        }
+        if st.shared.paused.load(Ordering::Relaxed) {
+            state.last_handled_seq = Some(seq);
+            reset_capture_retry(hwnd, &mut state);
+            return;
+        }
+    }
+
+    let cfg = &st.shared.capture_config;
+    let fg = winutil::foreground_process_name().filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"));
+    let source = winutil::clipboard_source_process_name()
+        .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"))
+        .or(fg);
+    let excluded = source.as_deref().is_some_and(|name| {
+        cfg.excluded_processes
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(name))
+    });
+    if excluded {
+        let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_handled_seq = Some(seq);
+        reset_capture_retry(hwnd, &mut state);
         return;
     }
-    let _ = SendMessageTimeoutW(
-        winutil::hwnd_from_raw(next_raw),
-        msg,
-        wparam,
-        lparam,
-        SMTO_ABORTIFHUNG | SMTO_BLOCK,
-        VIEWER_FORWARD_TIMEOUT_MS,
-        None,
-    );
+
+    match crate::clipboard::win::try_read_clipboard_raw(cfg) {
+        ClipboardRead::Captured(raw) => {
+            let pushed = st.shared.capture_queue.push(CaptureJob {
+                raw,
+                source_app: source,
+            });
+            if !pushed {
+                log_line("capture snapshot was rejected by queue limits");
+            }
+            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_handled_seq = Some(seq);
+            reset_capture_retry(hwnd, &mut state);
+        }
+        ClipboardRead::Nothing => {
+            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.last_handled_seq = Some(seq);
+            reset_capture_retry(hwnd, &mut state);
+        }
+        ClipboardRead::Busy => {
+            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
+                log_line(&format!(
+                    "clipboard stayed busy after {} retries; capture skipped",
+                    state.retry_attempts
+                ));
+                state.retry_attempts = 0;
+                if state.retry_timer_active {
+                    let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
+                    state.retry_timer_active = false;
+                }
+            } else {
+                state.retry_attempts += 1;
+                if !state.retry_timer_active
+                    && SetTimer(Some(hwnd), CAPTURE_RETRY_TIMER, CAPTURE_RETRY_DELAY_MS, None) != 0
+                {
+                    state.retry_timer_active = true;
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn capture_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => {
+            if let Some(st) = CAPTURE_STATE.get() {
+                let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.retry_attempts = 0;
+            }
+            capture_attempt(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == CAPTURE_RETRY_TIMER => {
+            capture_attempt(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Some(st) = CAPTURE_STATE.get() {
+                let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                reset_capture_retry(hwnd, &mut state);
+            }
+            let _ = RemoveClipboardFormatListener(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
 }
 
 pub fn spawn_listener(shared: Arc<AppShared>) {
@@ -280,20 +495,8 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
         let state = Arc::new(ListenerState {
             shared: shared.clone(),
             hotkey_label: cfg.hotkey.clone(),
-            next_viewer: AtomicIsize::new(0),
         });
-        let _ = STATE.set(state.clone());
-
-        match SetClipboardViewer(hwnd) {
-            Ok(next) => state.next_viewer.store(winutil::hwnd_raw(next), Ordering::Relaxed),
-            Err(e) => {
-                // No previous viewer makes SetClipboardViewer return NULL, which the
-                // windows crate reports as an error with last-error 0.
-                if GetLastError() != ERROR_SUCCESS {
-                    log_line(&format!("SetClipboardViewer: {e}"));
-                }
-            }
-        }
+        let _ = STATE.set(state);
 
         add_tray_icon(hwnd);
 
@@ -331,50 +534,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return LRESULT(0);
     }
     match msg {
-        WM_DRAWCLIPBOARD => {
-            let owner_is_ours = GetClipboardOwner().map(|o| o == hwnd).unwrap_or(false);
-            if !owner_is_ours {
-                if let Some(st) = STATE.get() {
-                    if !st.shared.paused.load(Ordering::Relaxed) {
-                        if let Ok(cfg) = st.shared.core.lock().map(|core| core.config.clone()) {
-                            let fg = winutil::foreground_process_name()
-                                .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"));
-                            let source = winutil::clipboard_source_process_name()
-                                .filter(|n| !n.eq_ignore_ascii_case("rustyclip.exe"))
-                                .or_else(|| fg.clone());
-                            let excluded = source.as_deref().is_some_and(|name| {
-                                cfg.excluded_processes.iter().any(|e| e.eq_ignore_ascii_case(name))
-                            });
-                            if !excluded {
-                                if let Some(raw) = crate::clipboard::win::read_clipboard_raw(&cfg) {
-                                    st.shared.capture_queue.push_latest(CaptureJob {
-                                        raw,
-                                        source_app: source,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let next = STATE
-                .get()
-                .map(|st| st.next_viewer.load(Ordering::Relaxed))
-                .unwrap_or(0);
-            forward_to_next_viewer(next, WM_DRAWCLIPBOARD, wparam, lparam);
-            LRESULT(0)
-        }
-        WM_CHANGECBCHAIN => {
-            if let Some(st) = STATE.get() {
-                let next = st.next_viewer.load(Ordering::Relaxed);
-                if lparam.0 == next {
-                    st.next_viewer.store(wparam.0 as isize, Ordering::Relaxed);
-                } else {
-                    forward_to_next_viewer(next, msg, wparam, lparam);
-                }
-            }
-            LRESULT(0)
-        }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_ID {
                 toggle_show();
@@ -404,10 +563,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Some(st) = STATE.get() {
-                let next = st.next_viewer.swap(0, Ordering::Relaxed);
-                let _ = ChangeClipboardChain(hwnd, winutil::hwnd_from_raw(next));
-            }
             PostQuitMessage(0);
             LRESULT(0)
         }
