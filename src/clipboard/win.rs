@@ -43,6 +43,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
+#[cfg(test)]
 fn open_clipboard_retry(hwnd: Option<HWND>) -> bool {
     for _ in 0..OPEN_RETRIES {
         if unsafe { OpenClipboard(hwnd) }.is_ok() {
@@ -51,6 +52,22 @@ fn open_clipboard_retry(hwnd: Option<HWND>) -> bool {
         sleep(Duration::from_millis(8));
     }
     false
+}
+
+fn open_clipboard_with_lock(
+    hwnd: Option<HWND>,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    for attempt in 0..OPEN_RETRIES {
+        let guard = CLIPBOARD_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return Some(guard);
+        }
+        drop(guard);
+        if attempt + 1 < OPEN_RETRIES {
+            sleep(Duration::from_millis(8));
+        }
+    }
+    None
 }
 
 fn is_format_available(fmt: u32) -> bool {
@@ -681,11 +698,12 @@ pub fn set_clipboard(
         }
     };
 
-    let _io_guard = CLIPBOARD_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if !open_clipboard_retry(Some(owner)) {
+    // Retry failures release the process-wide lock before sleeping, so the
+    // capture thread can still try to read a new clipboard update.
+    let Some(_io_guard) = open_clipboard_with_lock(Some(owner)) else {
         free_prepared(&mut prepared);
         return Err(t.err_clipboard_busy.to_string());
-    }
+    };
     let result = (|| -> Result<(), String> {
         unsafe { EmptyClipboard() }
             .map_err(|e| format!("{}: {e}", t.err_clipboard_prefix))?;

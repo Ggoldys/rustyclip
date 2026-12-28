@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::clipboard::win::ClipboardRead;
 use crate::history::{ClipItem, ClipKind};
 use crate::i18n::Lang;
-use crate::shared::{AppShared, CaptureJob, PasteDone, UiEvent};
+use crate::shared::{AppShared, CaptureJob, CapturePushOutcome, PasteDone, UiEvent};
 use crate::winutil;
 
 const CLASS_NAME: &str = "RustyClipListenerWindow";
@@ -65,8 +65,10 @@ struct CaptureState {
 
 #[cfg(test)]
 pub mod probe {
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     static NOTIFICATIONS: AtomicU64 = AtomicU64::new(0);
     static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
@@ -84,6 +86,25 @@ pub mod probe {
     static WORKER_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
     static WORKER_MAX_NS: AtomicU64 = AtomicU64::new(0);
     static READY: AtomicBool = AtomicBool::new(false);
+    static CAPTURED_TEXT_TIMES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+    fn captured_text_times_map() -> &'static Mutex<HashMap<String, Instant>> {
+        CAPTURED_TEXT_TIMES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn record_captured_text(text: &str, captured_at: Instant) {
+        let mut map = captured_text_times_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(text.to_string(), captured_at);
+    }
+
+    pub fn captured_text_times() -> HashMap<String, Instant> {
+        captured_text_times_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 
     #[derive(Debug, Clone, Copy, Default)]
     pub struct ProbeSnapshot {
@@ -129,6 +150,10 @@ pub mod probe {
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        captured_text_times_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     pub fn mark_ready() {
@@ -453,11 +478,11 @@ unsafe fn reset_capture_retry(hwnd: HWND, state: &mut CaptureLoopState) {
     }
 }
 
-unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState) {
+unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState, reason: &str) {
     let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
     if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
         log_line(&format!(
-            "clipboard unavailable or changing after {} retries; capture skipped",
+            "{reason} after {} retries; capture skipped",
             state.retry_attempts
         ));
         state.retry_attempts = 0;
@@ -540,21 +565,51 @@ unsafe fn capture_attempt(hwnd: HWND) {
             }
             #[cfg(test)]
             probe::captured();
+            #[cfg(test)]
+            let captured_at = std::time::Instant::now();
+            #[cfg(test)]
+            let captured_text = match &raw {
+                crate::clipboard::win::RawCapture::Text(text) => Some(text.clone()),
+                _ => None,
+            };
             let push_result = {
                 #[cfg(test)]
                 let started = std::time::Instant::now();
-                let pushed = st.shared.capture_queue.push(CaptureJob {
+                let result = st.shared.capture_queue.push(CaptureJob {
                     raw,
                     source_app: source,
                 });
                 #[cfg(test)]
                 probe::push_elapsed(started.elapsed());
-                pushed
+                result
             };
-            let _ = push_result;
-            let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.last_handled_seq = Some(seq);
-            reset_capture_retry(hwnd, &mut state);
+            match push_result {
+                CapturePushOutcome::Queued => {
+                    #[cfg(test)]
+                    if let Some(text) = captured_text {
+                        probe::record_captured_text(&text, captured_at);
+                    }
+                    let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.last_handled_seq = Some(seq);
+                    reset_capture_retry(hwnd, &mut state);
+                }
+                CapturePushOutcome::Dropped => {
+                    // The queue already logged the explicit data loss. Do not
+                    // retry a permanently oversized/overflowing capture.
+                    let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.last_handled_seq = Some(seq);
+                    reset_capture_retry(hwnd, &mut state);
+                }
+                CapturePushOutcome::Retryable(error) => {
+                    // Keep the sequence unhandled so the retry can read the same
+                    // clipboard contents again after a transient spool failure.
+                    schedule_capture_retry(
+                        hwnd,
+                        st,
+                        &format!("capture spool write failed ({error})"),
+                    );
+                }
+            }
         }
         ClipboardRead::Nothing { seq } => {
             let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -570,12 +625,12 @@ unsafe fn capture_attempt(hwnd: HWND) {
         ClipboardRead::Busy => {
             #[cfg(test)]
             probe::busy();
-            schedule_capture_retry(hwnd, st);
+            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing");
         }
         ClipboardRead::Changed => {
             #[cfg(test)]
             probe::changed();
-            schedule_capture_retry(hwnd, st);
+            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing");
         }
     }
 }
@@ -1127,7 +1182,7 @@ mod capture_tests {
         ] {
             probe::reset();
             let prefix = format!("rapid-{name}-");
-            let mut write_times: HashMap<String, i64> = HashMap::new();
+            let mut write_times: HashMap<String, Instant> = HashMap::new();
             let mut write_instants = Vec::with_capacity(count);
             let scenario_started = Instant::now();
             let mut last_value = String::new();
@@ -1139,8 +1194,9 @@ mod capture_tests {
                 }
                 let value = format!("{prefix}{i}");
                 write_clipboard_text(&value);
-                write_instants.push(Instant::now());
-                write_times.insert(value.clone(), crate::history::now_ms());
+                let written_at = Instant::now();
+                write_instants.push(written_at);
+                write_times.insert(value.clone(), written_at);
                 last_value = value;
             }
 
@@ -1160,7 +1216,8 @@ mod capture_tests {
             sleep(Duration::from_millis(20));
 
             let snapshot = probe::snapshot();
-            let captured_items: Vec<(String, i64)> = {
+            let captured_text_times = probe::captured_text_times();
+            let captured_items: Vec<String> = {
                 let core = shared.core.lock().unwrap();
                 core.items
                     .iter()
@@ -1168,29 +1225,35 @@ mod capture_tests {
                         item.text
                             .as_deref()
                             .filter(|text| text.starts_with(&prefix))
-                            .map(|text| (text.to_string(), item.created_at))
+                            .map(str::to_string)
                     })
                     .collect()
             };
-            let mut latencies: Vec<i64> = Vec::new();
-            let mut captured = 0usize;
-            for (text, created_at) in &captured_items {
-                if let Some(write_ms) = write_times.get(text) {
-                    captured += 1;
-                    latencies.push((*created_at - *write_ms).max(0));
+            let captured = captured_items.len();
+            let mut latencies: Vec<Duration> = Vec::new();
+            for text in &captured_items {
+                if let (Some(written_at), Some(captured_at)) = (
+                    write_times.get(text),
+                    captured_text_times.get(text),
+                ) {
+                    latencies.push(captured_at.saturating_duration_since(*written_at));
                 }
             }
             latencies.sort_unstable();
             let avg_latency = if latencies.is_empty() {
                 0.0
             } else {
-                latencies.iter().sum::<i64>() as f64 / latencies.len() as f64
+                latencies.iter().map(Duration::as_secs_f64).sum::<f64>() * 1000.0
+                    / latencies.len() as f64
             };
             let p95_latency = latencies
                 .get((latencies.len() * 95 / 100).min(latencies.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(0);
-            let max_latency = latencies.last().copied().unwrap_or(0);
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            let max_latency = latencies
+                .last()
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
             let actual_gap_ms = if write_instants.len() < 2 {
                 0.0
             } else {
@@ -1216,7 +1279,7 @@ mod capture_tests {
             };
             let qstats = shared.capture_queue.stats();
             eprintln!(
-                "rapid {name}: sent={count} captured={captured} lost={} actual_gap_ms={actual_gap_ms:.3} end_to_end_ms avg={avg_latency:.2} p95={p95_latency} max={max_latency} | events notif={} attempts={} captured={} dup={} busy={} changed={} skipped={} excluded={} | snapshot avg_us={snap_avg_us:.1} max_ms={:.3} push avg_us={push_avg_us:.1} max_us={:.1} worker avg_ms={worker_avg_ms:.3} max_ms={:.3} | queue mem={}B peak_mem={}B spool_files={} spool={}B spilled={} dropped={}",
+                "rapid {name}: sent={count} captured={captured} lost={} actual_gap_ms={actual_gap_ms:.3} copy_to_snapshot_ms avg={avg_latency:.3} p95={p95_latency:.3} max={max_latency:.3} | events notif={} attempts={} captured={} dup={} busy={} changed={} skipped={} excluded={} | snapshot avg_us={snap_avg_us:.1} max_ms={:.3} push avg_us={push_avg_us:.1} max_us={:.1} worker avg_ms={worker_avg_ms:.3} max_ms={:.3} | queue mem={}B peak_mem={}B spool_files={} spool={}B spilled={} dropped={}",
                 count - captured,
                 snapshot.notifications,
                 snapshot.attempts,

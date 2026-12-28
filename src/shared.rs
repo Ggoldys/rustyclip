@@ -34,6 +34,13 @@ pub struct PasteDone {
     pub result: Result<(), String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum CapturePushOutcome {
+    Queued,
+    Dropped,
+    Retryable(String),
+}
+
 const CAPTURE_QUEUE_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 const CAPTURE_QUEUE_MAX_MEMORY_JOBS: usize = 4096;
 const CAPTURE_QUEUE_SPOOL_LIMIT: usize = 256 * 1024 * 1024;
@@ -176,7 +183,7 @@ impl CaptureQueue {
         state.dropped_bytes = state.dropped_bytes.saturating_add(bytes);
     }
 
-    pub fn push(&self, job: CaptureJob) -> bool {
+    pub fn push(&self, job: CaptureJob) -> CapturePushOutcome {
         let weight = raw_capture_bytes(&job.raw);
         if weight > self.limits.memory_bytes {
             self.record_drop(weight);
@@ -184,7 +191,7 @@ impl CaptureQueue {
                 "capture dropped: snapshot of {weight} bytes exceeds {}-byte memory limit",
                 self.limits.memory_bytes
             ));
-            return false;
+            return CapturePushOutcome::Dropped;
         }
 
         loop {
@@ -200,7 +207,7 @@ impl CaptureQueue {
                     state.entries.push_back(QueuedEntry::Memory { job, bytes: weight });
                     drop(state);
                     self.ready.notify_one();
-                    return true;
+                    return CapturePushOutcome::Queued;
                 }
 
                 let Some(idx) = state
@@ -214,7 +221,7 @@ impl CaptureQueue {
                     crate::platform::log_line(
                         "capture dropped: memory queue is full and has no spillable jobs",
                     );
-                    return false;
+                    return CapturePushOutcome::Dropped;
                 };
                 let disk_bytes = match &state.entries[idx] {
                     QueuedEntry::Memory { job, .. } => spool_size(job),
@@ -235,7 +242,7 @@ impl CaptureQueue {
                         spool_files,
                         self.limits.spool_files
                     ));
-                    return false;
+                    return CapturePushOutcome::Dropped;
                 }
 
                 let slot_id = state.next_slot_id;
@@ -308,7 +315,7 @@ impl CaptureQueue {
                         crate::platform::log_line(
                             "capture lost: spool reservation marker disappeared",
                         );
-                        return false;
+                        return CapturePushOutcome::Dropped;
                     };
                     state.entries[pos] = QueuedEntry::Disk {
                         path,
@@ -331,14 +338,9 @@ impl CaptureQueue {
                     }
                     state.spool_bytes = state.spool_bytes.saturating_sub(disk_bytes);
                     state.spool_files = state.spool_files.saturating_sub(1);
-                    state.dropped_jobs = state.dropped_jobs.saturating_add(1);
-                    state.dropped_bytes = state.dropped_bytes.saturating_add(weight);
                     drop(state);
                     self.ready.notify_all();
-                    crate::platform::log_line(&format!(
-                        "capture dropped: disk spool write failed ({e}); memory queue kept within limits"
-                    ));
-                    return false;
+                    return CapturePushOutcome::Retryable(e.to_string());
                 }
             }
         }
@@ -670,13 +672,17 @@ mod tests {
         }
     }
 
+    fn assert_queued(outcome: CapturePushOutcome) {
+        assert_eq!(outcome, CapturePushOutcome::Queued);
+    }
+
     #[test]
     fn capture_queue_spills_without_losing_order() {
         let dir = temp_spool("order");
         let queue = CaptureQueue::with_limits(dir.clone(), limits(8, 2, 1 << 20, 16));
-        assert!(queue.push(text_job("aaaa")));
-        assert!(queue.push(text_job("bbbb")));
-        assert!(queue.push(text_job("cccc")));
+        assert_queued(queue.push(text_job("aaaa")));
+        assert_queued(queue.push(text_job("bbbb")));
+        assert_queued(queue.push(text_job("cccc")));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let stats = queue.stats();
         assert_eq!(stats.memory_jobs, 2);
@@ -701,7 +707,7 @@ mod tests {
     fn capture_queue_rejects_oversized_single_job() {
         let dir = temp_spool("oversized");
         let queue = CaptureQueue::with_limits(dir.clone(), limits(3, 8, 1 << 20, 16));
-        assert!(!queue.push(text_job("abcd")));
+        assert_eq!(queue.push(text_job("abcd")), CapturePushOutcome::Dropped);
         assert!(queue.is_empty());
         assert_eq!(queue.stats().dropped_jobs, 1);
         assert_eq!(queue.stats().dropped_bytes, 4);
@@ -713,12 +719,12 @@ mod tests {
     fn capture_queue_respects_disk_spool_limits() {
         let dir = temp_spool("disk_limit");
         let queue = CaptureQueue::with_limits(dir.clone(), limits(8, 1, 1 << 20, 1));
-        assert!(queue.push(text_job("aaaa")));
-        assert!(queue.push(text_job("bbbb")));
+        assert_queued(queue.push(text_job("aaaa")));
+        assert_queued(queue.push(text_job("bbbb")));
         assert_eq!(queue.stats().spool_files, 1);
         // Spool file budget is full; the new job must be rejected, not added over
         // the memory limit and not silently spilled over the disk limit.
-        assert!(!queue.push(text_job("cccc")));
+        assert_eq!(queue.push(text_job("cccc")), CapturePushOutcome::Dropped);
         let stats = queue.stats();
         assert_eq!(stats.dropped_jobs, 1);
         assert!(stats.memory_bytes <= 8);
@@ -736,21 +742,30 @@ mod tests {
     fn capture_queue_spool_write_failure_keeps_memory_limit() {
         let dir = temp_spool("spool_fail");
         let queue = CaptureQueue::with_limits(dir.clone(), limits(8, 1, 1 << 20, 16));
-        assert!(queue.push(text_job("aaaa")));
+        assert_queued(queue.push(text_job("aaaa")));
         // Block spill path by replacing the spool directory with a regular file.
         fs::remove_dir_all(&dir).unwrap();
         fs::write(&dir, b"not a directory").unwrap();
-        assert!(!queue.push(text_job("bbbb")));
+        let outcome = queue.push(text_job("bbbb"));
+        assert!(matches!(outcome, CapturePushOutcome::Retryable(_)), "{outcome:?}");
         let stats = queue.stats();
         assert_eq!(stats.memory_jobs, 1);
         assert_eq!(stats.memory_bytes, 4);
         assert_eq!(stats.spool_files, 0);
-        assert_eq!(stats.dropped_jobs, 1);
-        assert_eq!(stats.dropped_bytes, 4);
-        let job = queue.pop_blocking();
-        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "aaaa"));
+        assert_eq!(stats.dropped_jobs, 0);
+        assert_eq!(stats.dropped_bytes, 0);
+
+        // Once the spool path recovers, retrying the same capture succeeds.
+        fs::remove_file(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        assert_queued(queue.push(text_job("bbbb")));
+        for expected in ["aaaa", "bbbb"] {
+            let job = queue.pop_blocking();
+            assert!(matches!(job.raw, RawCapture::Text(ref s) if s == expected));
+        }
         assert!(queue.is_empty());
-        let _ = fs::remove_file(&dir);
+        assert_eq!(queue.stats().dropped_jobs, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -800,7 +815,7 @@ mod tests {
         for i in 0..total_jobs {
             let mut text = payload.clone();
             text.push_str(&i.to_string());
-            assert!(queue.push(CaptureJob {
+            assert_queued(queue.push(CaptureJob {
                 raw: RawCapture::Text(text),
                 source_app: None,
             }));
