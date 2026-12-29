@@ -2,6 +2,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Stroke};
@@ -141,7 +142,9 @@ pub struct RustyClipApp {
     scroll_to_selected: bool,
     status: Option<String>,
     status_ok: bool,
+    status_until: Option<Instant>,
     confirm_clear: bool,
+    confirm_clear_until: Option<Instant>,
     autostart: bool,
     armed: bool,
     show_frames: u32,
@@ -180,7 +183,9 @@ impl RustyClipApp {
             scroll_to_selected: false,
             status: None,
             status_ok: false,
+            status_until: None,
             confirm_clear: false,
+            confirm_clear_until: None,
             autostart: crate::platform::autostart_enabled(),
             armed: false,
             show_frames: 0,
@@ -197,6 +202,43 @@ impl RustyClipApp {
         if rev != self.rows_rev {
             self.rows_rev = rev;
             self.rows = items.into_iter().map(Row::new).collect();
+        }
+    }
+
+    fn set_status(&mut self, ctx: &egui::Context, text: String, ok: bool) {
+        let duration = if ok {
+            Duration::from_millis(2400)
+        } else {
+            Duration::from_millis(3600)
+        };
+        self.status = Some(text);
+        self.status_ok = ok;
+        self.status_until = Some(Instant::now() + duration);
+        ctx.request_repaint_after(duration);
+    }
+
+    fn expire_overlays(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        if let Some(until) = self.confirm_clear_until {
+            if now >= until {
+                self.confirm_clear = false;
+                self.confirm_clear_until = None;
+            } else {
+                next = Some(until - now);
+            }
+        }
+        if let Some(until) = self.status_until {
+            if now >= until {
+                self.status = None;
+                self.status_until = None;
+            } else {
+                let remaining = until - now;
+                next = Some(next.map_or(remaining, |current| current.min(remaining)));
+            }
+        }
+        if let Some(remaining) = next {
+            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -254,7 +296,9 @@ impl RustyClipApp {
         self.selected = 0;
         self.status = None;
         self.status_ok = false;
+        self.status_until = None;
         self.confirm_clear = false;
+        self.confirm_clear_until = None;
         self.autostart = crate::platform::autostart_enabled();
         self.focus_search = true;
         self.scroll_to_selected = true;
@@ -273,6 +317,10 @@ impl RustyClipApp {
             self.shared.cancel_pending_paste();
         }
         self.confirm_clear = false;
+        self.confirm_clear_until = None;
+        self.status = None;
+        self.status_ok = false;
+        self.status_until = None;
         // Park off-screen first: pending repaint timers must fire while the window
         // is still paintable, otherwise eframe's event loop spins on ControlFlow::Poll.
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
@@ -330,6 +378,8 @@ impl RustyClipApp {
                     let core = self.shared.core.lock().unwrap();
                     core.config.lang()
                 };
+                self.confirm_clear = false;
+                self.confirm_clear_until = None;
                 match self.shared.clear_history() {
                     Ok(_) => {
                         self.rows.clear();
@@ -339,15 +389,19 @@ impl RustyClipApp {
                         self.filter = Filter::All;
                         self.selected = 0;
                         self.scroll_to_selected = false;
-                        self.confirm_clear = false;
-                        self.status = Some(lang.strings().history_cleared.to_string());
-                        self.status_ok = true;
                         self.ensure_rows();
+                        self.set_status(
+                            ctx,
+                            lang.strings().history_cleared.to_string(),
+                            true,
+                        );
                     }
                     Err(e) => {
-                        self.confirm_clear = false;
-                        self.status = Some(format!("{}: {e}", lang.strings().err_clear_history));
-                        self.status_ok = false;
+                        self.set_status(
+                            ctx,
+                            format!("{}: {e}", lang.strings().err_clear_history),
+                            false,
+                        );
                     }
                 }
                 ctx.request_repaint();
@@ -368,6 +422,7 @@ impl RustyClipApp {
         self.pending_paste = Some(generation);
         self.status = None;
         self.status_ok = false;
+        self.status_until = None;
         if let Err(e) = crate::platform::spawn_paste_prepare(
             self.shared.clone(),
             generation,
@@ -379,8 +434,11 @@ impl RustyClipApp {
         ) {
             self.pending_paste = None;
             self.shared.cancel_pending_paste();
-            self.status = Some(format!("{}: {e}", lang.strings().err_spawn_paste));
-            self.status_ok = false;
+            self.set_status(
+                ctx,
+                format!("{}: {e}", lang.strings().err_spawn_paste),
+                false,
+            );
             ctx.request_repaint();
         }
     }
@@ -409,8 +467,7 @@ impl RustyClipApp {
                     }
                 }
                 Err(e) => {
-                    self.status = Some(e);
-                    self.status_ok = false;
+                    self.set_status(ctx, e, false);
                     ctx.request_repaint();
                 }
             }
@@ -428,8 +485,9 @@ impl RustyClipApp {
         });
         let pin = command_key_pressed(ctx, egui::Key::P);
         let del = command_key_pressed(ctx, egui::Key::Delete);
-        if escape && self.view == View::Settings && self.confirm_clear {
+        if escape && self.confirm_clear {
             self.confirm_clear = false;
+            self.confirm_clear_until = None;
             ctx.request_repaint();
             return None;
         }
@@ -482,6 +540,7 @@ impl eframe::App for RustyClipApp {
         }
         self.handle_events(ctx);
         self.handle_paste_results(ctx);
+        self.expire_overlays(ctx);
         if !self.shared.ui_visible.load(Ordering::Relaxed) {
             // Only hide the native window on a "settled" pass: if this pass began
             // with an outstanding repaint, egui has already queued one follow-up
@@ -537,7 +596,9 @@ impl eframe::App for RustyClipApp {
                 scroll_to_selected,
                 status,
                 status_ok,
+                status_until: _,
                 confirm_clear,
+                confirm_clear_until,
                 autostart,
                 ..
             } = self;
@@ -582,17 +643,31 @@ impl eframe::App for RustyClipApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let gear = icon_button(ui, "⚙", *view == View::Settings);
-                                        if gear.clicked() {
-                                            *view = if *view == View::Settings {
-                                                View::History
-                                            } else {
-                                                View::Settings
-                                            };
-                                            *confirm_clear = false;
-                                            if *view == View::History {
-                                                *focus_search = true;
-                                            }
+                                    if gear.clicked() {
+                                        *view = if *view == View::Settings {
+                                            View::History
+                                        } else {
+                                            View::Settings
+                                        };
+                                        *confirm_clear = false;
+                                        *confirm_clear_until = None;
+                                        if *view == View::History {
+                                            *focus_search = true;
                                         }
+                                    }
+                                    ui.add_space(2.0);
+                                    let trash = trash_icon_button(ui, *confirm_clear, t.clear_history);
+                                    if trash.clicked() {
+                                        *confirm_clear = !*confirm_clear;
+                                        *confirm_clear_until = if *confirm_clear {
+                                            let delay = Duration::from_secs(5);
+                                            ctx.request_repaint_after(delay);
+                                            Some(Instant::now() + delay)
+                                        } else {
+                                            None
+                                        };
+                                        ctx.request_repaint();
+                                    }
                                     if *view == View::History {
                                         ui.add_space(2.0);
                                         ui.label(
@@ -624,38 +699,6 @@ impl eframe::App for RustyClipApp {
                             new_lang = Some(l);
                         }
                     });
-                    ui.add_space(18.0);
-                    if *confirm_clear {
-                        ui.label(
-                            RichText::new(t.clear_history_warning)
-                                .size(11.5)
-                                .color(Color32::from_rgb(235, 170, 170)),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui.button(t.cancel).clicked() {
-                                *confirm_clear = false;
-                            }
-                            ui.add_space(6.0);
-                            let clear_button = egui::Button::new(
-                                RichText::new(t.clear_history_action).color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(160, 52, 52));
-                            if ui.add(clear_button).clicked() {
-                                *confirm_clear = false;
-                                action = Some(Action::ClearHistory);
-                            }
-                        });
-                    } else {
-                        let clear_button = egui::Button::new(
-                            RichText::new(t.clear_history)
-                                .color(Color32::from_rgb(235, 140, 140)),
-                        )
-                        .fill(Color32::from_rgb(45, 30, 34));
-                        if ui.add(clear_button).clicked() {
-                            *confirm_clear = true;
-                        }
-                    }
                 } else {
                 let search_frame = egui::Frame::none()
                     .fill(Color32::from_rgb(37, 38, 49))
@@ -705,8 +748,7 @@ impl eframe::App for RustyClipApp {
                     *selected = visible.len() - 1;
                 }
 
-                let footer_h = if status.is_some() { 22.0 } else { 0.0 };
-                let list_h = (ui.available_height() - footer_h).max(80.0);
+                let list_h = ui.available_height().max(80.0);
 
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), list_h),
@@ -718,6 +760,21 @@ impl eframe::App for RustyClipApp {
                                 ui.label(RichText::new(t.nothing_found).weak());
                             });
                         } else {
+                            let scroll_rect = ui.available_rect_before_wrap();
+                            let spacing_y = ui.spacing().item_spacing.y;
+                            let content_height =
+                                (ROW_H + spacing_y) * visible.len() as f32 - spacing_y;
+                            if content_height > scroll_rect.height() {
+                                let track = Rect::from_min_max(
+                                    egui::pos2(scroll_rect.right() - 4.25, scroll_rect.top() + 2.0),
+                                    egui::pos2(
+                                        scroll_rect.right() - 1.75,
+                                        scroll_rect.bottom() - 2.0,
+                                    ),
+                                );
+                                ui.painter()
+                                    .rect_filled(track, 1.25, Color32::from_rgb(70, 126, 190));
+                            }
                             egui::ScrollArea::vertical()
                                 .id_salt("history_list")
                                 .auto_shrink([false, false])
@@ -967,17 +1024,19 @@ impl eframe::App for RustyClipApp {
                 );
 
                 }
-                if let Some(s) = status.as_ref() {
-                    let color = if *status_ok {
-                        Color32::from_rgb(120, 200, 140)
-                    } else {
-                        Color32::from_rgb(235, 110, 110)
-                    };
-                    ui.add(
-                        egui::Label::new(RichText::new(s).color(color).size(11.0)).truncate(),
-                    );
-                }
             });
+            if *confirm_clear {
+                draw_clear_confirm(
+                    ctx,
+                    t,
+                    confirm_clear,
+                    confirm_clear_until,
+                    &mut action,
+                );
+            }
+            if let Some(text) = status.as_ref() {
+                draw_toast(ctx, text, *status_ok);
+            }
         }
 
         if let Some(l) = new_lang {
@@ -1121,22 +1180,190 @@ fn ensure_thumb(
     Some(result)
 }
 
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
 fn icon_button(ui: &mut egui::Ui, glyph: &str, active: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
-    let color = if resp.hovered() || active {
-        Color32::from_rgb(240, 242, 250)
-    } else {
-        Color32::from_rgb(140, 143, 160)
-    };
+    let hovered = resp.hovered();
+    let progress = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id(("header_icon", glyph)),
+        hovered || active,
+        0.16,
+    );
+    if progress > 0.0 && progress < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let color = mix_color(
+        Color32::from_rgb(140, 143, 160),
+        Color32::from_rgb(240, 242, 250),
+        progress,
+    );
     let galley = ui
         .painter()
         .layout_no_wrap(glyph.to_string(), FontId::proportional(16.0), color);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
-    if resp.hovered() {
+    if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+fn trash_icon_button(ui: &mut egui::Ui, active: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let progress = ui.ctx().animate_bool_with_time(
+        ui.make_persistent_id("header_trash_icon"),
+        hovered || active,
+        0.16,
+    );
+    if progress > 0.0 && progress < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let color = mix_color(
+        Color32::from_rgb(140, 143, 160),
+        Color32::from_rgb(240, 242, 250),
+        progress,
+    );
+    let painter = ui.painter();
+    let center = rect.center();
+    let point = |dx: f32, dy: f32| egui::pos2(center.x + dx, center.y + dy);
+    let lid_y = center.y - 5.5;
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 6.5, lid_y),
+            egui::pos2(center.x + 6.5, lid_y),
+        ],
+        stroke,
+    );
+    painter.line_segment([point(-2.4, -5.5), point(-2.4, -8.1)], stroke);
+    painter.line_segment([point(2.4, -5.5), point(2.4, -8.1)], stroke);
+    painter.line_segment([point(-2.4, -8.1), point(2.4, -8.1)], stroke);
+    let body = Rect::from_min_max(point(-4.6, -3.5), point(4.6, 7.6));
+    painter.rect(
+        body,
+        1.6,
+        Color32::TRANSPARENT,
+        Stroke::new(1.35_f32, color),
+    );
+    let slat = Stroke::new(1.2_f32, color);
+    painter.line_segment([point(-1.6, -1.1), point(-1.6, 5.2)], slat);
+    painter.line_segment([point(1.6, -1.1), point(1.6, 5.2)], slat);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn draw_clear_confirm(
+    ctx: &egui::Context,
+    t: &Strings,
+    confirm: &mut bool,
+    until: &mut Option<Instant>,
+    action: &mut Option<Action>,
+) {
+    let mut close = false;
+    let mut execute = false;
+    egui::Area::new(egui::Id::new("clear_history_confirm"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::RIGHT_TOP, egui::vec2(-14.0, 58.0))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(30, 31, 41))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(94, 78, 98)))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(12.0, 11.0))
+                .show(ui, |ui| {
+                    ui.set_width(252.0);
+                    ui.label(
+                        RichText::new(t.clear_history)
+                            .strong()
+                            .size(12.5)
+                            .color(TEXT_BRIGHT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(t.clear_history_warning)
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let button_width = ((ui.available_width() - 8.0) / 2.0).max(60.0);
+                        let cancel_button = egui::Button::new(
+                            RichText::new(t.cancel).size(11.5).color(TEXT_NORMAL),
+                        )
+                        .fill(Color32::from_rgb(46, 48, 62))
+                        .min_size(egui::vec2(button_width, 28.0));
+                        if ui.add(cancel_button).clicked() {
+                            close = true;
+                        }
+                        let clear_button = egui::Button::new(
+                            RichText::new(t.clear_history_action)
+                                .size(11.5)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(168, 52, 58))
+                        .min_size(egui::vec2(button_width, 28.0));
+                        if ui.add(clear_button).clicked() {
+                            execute = true;
+                        }
+                    });
+                });
+        });
+    if close {
+        *confirm = false;
+        *until = None;
+    }
+    if execute {
+        *confirm = false;
+        *until = None;
+        *action = Some(Action::ClearHistory);
+    }
+}
+
+fn draw_toast(ctx: &egui::Context, text: &str, ok: bool) {
+    let accent = if ok {
+        ACCENT
+    } else {
+        Color32::from_rgb(235, 110, 110)
+    };
+    egui::Area::new(egui::Id::new("status_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(31, 32, 41))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 64)))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(300.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (bar, _) = ui.allocate_exact_size(
+                            egui::vec2(3.0, 14.0),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(bar, 1.5, accent);
+                        ui.label(RichText::new(text).size(11.5).color(TEXT_NORMAL));
+                    });
+                });
+        });
 }
 
 fn lang_switch(ui: &mut egui::Ui, current: Lang) -> Option<Lang> {
@@ -1216,6 +1443,12 @@ fn row_menu_items(
     action: &mut Option<Action>,
     t: &'static Strings,
 ) {
+    {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_fill = Color32::from_rgb(34, 34, 42);
+        widgets.hovered.bg_fill = Color32::from_rgb(40, 40, 48);
+        widgets.active.bg_fill = Color32::from_rgb(52, 88, 160);
+    }
     if ui.button(t.menu_paste).clicked() {
         *action = Some(Action::Paste {
             row,
@@ -1330,13 +1563,27 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(205, 208, 220);
     visuals.widgets.hovered.fg_stroke.color = Color32::from_rgb(242, 243, 248);
     visuals.widgets.active.fg_stroke.color = Color32::WHITE;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 40, 48);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 34, 42);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 88, 160);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(120, 190, 255);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(88, 166, 255);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(72, 148, 240);
+    visuals.extreme_bg_color = Color32::TRANSPARENT;
     visuals.widgets.inactive.rounding = Rounding::same(6.0);
     visuals.widgets.hovered.rounding = Rounding::same(6.0);
     visuals.widgets.active.rounding = Rounding::same(6.0);
-    ctx.set_visuals(visuals);
+    let mut scroll = egui::style::ScrollStyle::thin();
+    scroll.bar_width = 7.0;
+    scroll.floating_width = 6.0;
+    scroll.floating_allocated_width = 8.0;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.0;
+    scroll.interact_background_opacity = 0.0;
+    scroll.dormant_handle_opacity = 1.0;
+    scroll.active_handle_opacity = 1.0;
+    scroll.interact_handle_opacity = 1.0;
+    ctx.all_styles_mut(move |style| {
+        style.visuals = visuals.clone();
+        style.spacing.scroll = scroll;
+    });
 }
 
 #[cfg(test)]
