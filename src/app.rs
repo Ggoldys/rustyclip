@@ -767,10 +767,21 @@ impl eframe::App for RustyClipApp {
                                 ui.painter()
                                     .rect_filled(track, 1.25, Color32::from_rgb(70, 126, 190));
                             }
-                            egui::ScrollArea::vertical()
-                                .id_salt("history_list")
-                                .auto_shrink([false, false])
-                                .show_rows(ui, ROW_H, visible.len(), |ui, range| {
+                            ui.scope(|ui| {
+                                {
+                                    let visuals = ui.visuals_mut();
+                                    visuals.extreme_bg_color = Color32::TRANSPARENT;
+                                    visuals.widgets.inactive.bg_fill =
+                                        Color32::from_rgb(88, 166, 255);
+                                    visuals.widgets.hovered.bg_fill =
+                                        Color32::from_rgb(120, 190, 255);
+                                    visuals.widgets.active.bg_fill =
+                                        Color32::from_rgb(72, 148, 240);
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("history_list")
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, ROW_H, visible.len(), |ui, range| {
                                     for vi in range {
                                         let ri = visible[vi];
                                         let row = &rows[ri];
@@ -1011,6 +1022,7 @@ impl eframe::App for RustyClipApp {
                                         });
                                     }
                                 });
+                            });
                         }
                     },
                 );
@@ -1574,10 +1586,10 @@ fn setup_style(ctx: &egui::Context) {
     visuals.widgets.inactive.fg_stroke.color = Color32::from_rgb(205, 208, 220);
     visuals.widgets.hovered.fg_stroke.color = Color32::from_rgb(242, 243, 248);
     visuals.widgets.active.fg_stroke.color = Color32::WHITE;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(120, 190, 255);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(88, 166, 255);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(72, 148, 240);
-    visuals.extreme_bg_color = Color32::TRANSPARENT;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 40, 48);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(34, 34, 42);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(52, 88, 160);
+    visuals.extreme_bg_color = Color32::from_rgb(27, 28, 34);
     visuals.widgets.inactive.rounding = Rounding::same(6.0);
     visuals.widgets.hovered.rounding = Rounding::same(6.0);
     visuals.widgets.active.rounding = Rounding::same(6.0);
@@ -1601,6 +1613,57 @@ fn setup_style(ctx: &egui::Context) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn scrollbar_scope_uses_blue_without_changing_global_theme() {
+        let ctx = egui::Context::default();
+        setup_style(&ctx);
+        let global = ctx.style().visuals.clone();
+        assert_eq!(global.widgets.inactive.bg_fill, Color32::from_rgb(34, 34, 42));
+        assert_eq!(global.widgets.hovered.bg_fill, Color32::from_rgb(40, 40, 48));
+        assert_ne!(global.extreme_bg_color, Color32::TRANSPARENT);
+
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut build = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.scope(|ui| {
+                    {
+                        let visuals = ui.visuals_mut();
+                        visuals.extreme_bg_color = Color32::TRANSPARENT;
+                        visuals.widgets.inactive.bg_fill = Color32::from_rgb(88, 166, 255);
+                        visuals.widgets.hovered.bg_fill = Color32::from_rgb(120, 190, 255);
+                        visuals.widgets.active.bg_fill = Color32::from_rgb(72, 148, 240);
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("test_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for i in 0..100 {
+                                ui.label(format!("row {i}"));
+                            }
+                        });
+                });
+            });
+        };
+        let _ = ctx.run(input.clone(), &mut build);
+        let output = ctx.run(input, &mut build);
+        let blue = [
+            Color32::from_rgb(88, 166, 255),
+            Color32::from_rgb(120, 190, 255),
+            Color32::from_rgb(72, 148, 240),
+        ];
+        let found = output.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Rect(rect) => blue.contains(&rect.fill),
+            _ => false,
+        });
+        assert!(found, "scrollbar handle did not use local blue color");
+    }
 
     #[test]
     #[ignore = "stress test for large histories"]
