@@ -142,9 +142,9 @@ pub struct RustyClipApp {
     scroll_to_selected: bool,
     status: Option<String>,
     status_ok: bool,
+    status_shown_at: Option<Instant>,
     status_until: Option<Instant>,
     confirm_clear: bool,
-    confirm_clear_until: Option<Instant>,
     autostart: bool,
     armed: bool,
     show_frames: u32,
@@ -183,9 +183,9 @@ impl RustyClipApp {
             scroll_to_selected: false,
             status: None,
             status_ok: false,
+            status_shown_at: None,
             status_until: None,
             confirm_clear: false,
-            confirm_clear_until: None,
             autostart: crate::platform::autostart_enabled(),
             armed: false,
             show_frames: 0,
@@ -207,38 +207,39 @@ impl RustyClipApp {
 
     fn set_status(&mut self, ctx: &egui::Context, text: String, ok: bool) {
         let duration = if ok {
-            Duration::from_millis(2400)
+            Duration::from_millis(2200)
         } else {
-            Duration::from_millis(3600)
+            Duration::from_millis(3800)
         };
+        let now = Instant::now();
         self.status = Some(text);
         self.status_ok = ok;
-        self.status_until = Some(Instant::now() + duration);
-        ctx.request_repaint_after(duration);
+        self.status_shown_at = Some(now);
+        self.status_until = Some(now + duration);
+        ctx.request_repaint();
     }
 
     fn expire_overlays(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let mut next: Option<Duration> = None;
-        if let Some(until) = self.confirm_clear_until {
-            if now >= until {
-                self.confirm_clear = false;
-                self.confirm_clear_until = None;
-            } else {
-                next = Some(until - now);
-            }
-        }
         if let Some(until) = self.status_until {
             if now >= until {
                 self.status = None;
+                self.status_ok = false;
+                self.status_shown_at = None;
                 self.status_until = None;
             } else {
-                let remaining = until - now;
-                next = Some(next.map_or(remaining, |current| current.min(remaining)));
+                let elapsed = now.saturating_duration_since(
+                    self.status_shown_at.unwrap_or(now),
+                );
+                let remaining = until.saturating_duration_since(now);
+                const FADE_IN: Duration = Duration::from_millis(180);
+                const FADE_OUT: Duration = Duration::from_millis(260);
+                if elapsed < FADE_IN || remaining < FADE_OUT {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                } else {
+                    ctx.request_repaint_after(remaining - FADE_OUT);
+                }
             }
-        }
-        if let Some(remaining) = next {
-            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -296,9 +297,9 @@ impl RustyClipApp {
         self.selected = 0;
         self.status = None;
         self.status_ok = false;
+        self.status_shown_at = None;
         self.status_until = None;
         self.confirm_clear = false;
-        self.confirm_clear_until = None;
         self.autostart = crate::platform::autostart_enabled();
         self.focus_search = true;
         self.scroll_to_selected = true;
@@ -317,9 +318,9 @@ impl RustyClipApp {
             self.shared.cancel_pending_paste();
         }
         self.confirm_clear = false;
-        self.confirm_clear_until = None;
         self.status = None;
         self.status_ok = false;
+        self.status_shown_at = None;
         self.status_until = None;
         // Park off-screen first: pending repaint timers must fire while the window
         // is still paintable, otherwise eframe's event loop spins on ControlFlow::Poll.
@@ -379,7 +380,6 @@ impl RustyClipApp {
                     core.config.lang()
                 };
                 self.confirm_clear = false;
-                self.confirm_clear_until = None;
                 match self.shared.clear_history() {
                     Ok(_) => {
                         self.rows.clear();
@@ -422,6 +422,7 @@ impl RustyClipApp {
         self.pending_paste = Some(generation);
         self.status = None;
         self.status_ok = false;
+        self.status_shown_at = None;
         self.status_until = None;
         if let Err(e) = crate::platform::spawn_paste_prepare(
             self.shared.clone(),
@@ -487,7 +488,6 @@ impl RustyClipApp {
         let del = command_key_pressed(ctx, egui::Key::Delete);
         if escape && self.confirm_clear {
             self.confirm_clear = false;
-            self.confirm_clear_until = None;
             ctx.request_repaint();
             return None;
         }
@@ -596,9 +596,9 @@ impl eframe::App for RustyClipApp {
                 scroll_to_selected,
                 status,
                 status_ok,
-                status_until: _,
+                status_shown_at,
+                status_until,
                 confirm_clear,
-                confirm_clear_until,
                 autostart,
                 ..
             } = self;
@@ -650,7 +650,6 @@ impl eframe::App for RustyClipApp {
                                             View::Settings
                                         };
                                         *confirm_clear = false;
-                                        *confirm_clear_until = None;
                                         if *view == View::History {
                                             *focus_search = true;
                                         }
@@ -659,13 +658,6 @@ impl eframe::App for RustyClipApp {
                                     let trash = trash_icon_button(ui, *confirm_clear, t.clear_history);
                                     if trash.clicked() {
                                         *confirm_clear = !*confirm_clear;
-                                        *confirm_clear_until = if *confirm_clear {
-                                            let delay = Duration::from_secs(5);
-                                            ctx.request_repaint_after(delay);
-                                            Some(Instant::now() + delay)
-                                        } else {
-                                            None
-                                        };
                                         ctx.request_repaint();
                                     }
                                     if *view == View::History {
@@ -1026,16 +1018,22 @@ impl eframe::App for RustyClipApp {
                 }
             });
             if *confirm_clear {
-                draw_clear_confirm(
-                    ctx,
-                    t,
-                    confirm_clear,
-                    confirm_clear_until,
-                    &mut action,
-                );
+                draw_clear_confirm(ctx, t, confirm_clear, &mut action);
             }
             if let Some(text) = status.as_ref() {
-                draw_toast(ctx, text, *status_ok);
+                let now = Instant::now();
+                let (alpha, slide_y) = match (*status_shown_at, *status_until) {
+                    (Some(start), Some(until)) => {
+                        let elapsed = now.saturating_duration_since(start).as_secs_f32();
+                        let remaining = until.saturating_duration_since(now).as_secs_f32();
+                        let fade_in = (elapsed / 0.18).clamp(0.0, 1.0);
+                        let fade_out = (remaining / 0.26).clamp(0.0, 1.0);
+                        let alpha = fade_in.min(fade_out);
+                        (alpha, (1.0 - alpha) * 8.0)
+                    }
+                    _ => (1.0, 0.0),
+                };
+                draw_toast(ctx, text, *status_ok, alpha, slide_y);
             }
         }
 
@@ -1271,7 +1269,6 @@ fn draw_clear_confirm(
     ctx: &egui::Context,
     t: &Strings,
     confirm: &mut bool,
-    until: &mut Option<Instant>,
     action: &mut Option<Action>,
 ) {
     let mut close = false;
@@ -1326,29 +1323,38 @@ fn draw_clear_confirm(
         });
     if close {
         *confirm = false;
-        *until = None;
     }
     if execute {
         *confirm = false;
-        *until = None;
         *action = Some(Action::ClearHistory);
     }
 }
 
-fn draw_toast(ctx: &egui::Context, text: &str, ok: bool) {
+fn fade_color(color: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (color.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8,
+    )
+}
+
+fn draw_toast(ctx: &egui::Context, text: &str, ok: bool, alpha: f32, slide_y: f32) {
     let accent = if ok {
         ACCENT
     } else {
         Color32::from_rgb(235, 110, 110)
     };
+    let background = Color32::from_rgb(31, 32, 41);
+    let border = Color32::from_rgb(52, 52, 64);
     egui::Area::new(egui::Id::new("status_toast"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+        .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0 + slide_y))
         .interactable(false)
         .show(ctx, |ui| {
             egui::Frame::none()
-                .fill(Color32::from_rgb(31, 32, 41))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 52, 64)))
+                .fill(fade_color(background, alpha))
+                .stroke(Stroke::new(1.0_f32, fade_color(border, alpha)))
                 .rounding(Rounding::same(8.0))
                 .inner_margin(Margin::symmetric(12.0, 8.0))
                 .show(ui, |ui| {
@@ -1359,8 +1365,13 @@ fn draw_toast(ctx: &egui::Context, text: &str, ok: bool) {
                             egui::vec2(3.0, 14.0),
                             egui::Sense::hover(),
                         );
-                        ui.painter().rect_filled(bar, 1.5, accent);
-                        ui.label(RichText::new(text).size(11.5).color(TEXT_NORMAL));
+                        ui.painter()
+                            .rect_filled(bar, 1.5, fade_color(accent, alpha));
+                        ui.label(
+                            RichText::new(text)
+                                .size(11.5)
+                                .color(fade_color(TEXT_NORMAL, alpha)),
+                        );
                     });
                 });
         });
