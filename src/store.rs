@@ -15,6 +15,12 @@ pub struct Store {
     conn: Connection,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearHistoryOutcome {
+    pub removed: usize,
+    pub file_errors: Vec<String>,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("open db: {e}"))?;
@@ -171,6 +177,13 @@ impl Store {
                 stmt.execute(params![id]).map_err(|e| e.to_string())?;
             }
         }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn clear_all(&self) -> Result<(), String> {
+        let tx = self.conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM items", [])
+            .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -452,6 +465,42 @@ fn remove_item_files(item: &ClipItem, paths: &Paths) {
             ));
         }
     }
+}
+
+pub fn clear_media_storage(paths: &Paths) -> Vec<String> {
+    let mut errors = Vec::new();
+    for dir in [&paths.images, &paths.thumbs] {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(format!("read_dir {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    errors.push(format!("read_dir {}: {e}", dir.display()));
+                    continue;
+                }
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !crate::paths::is_safe_media_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    errors.push(format!("remove {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+    errors
 }
 
 fn sort_order(a: &ClipItem, b: &ClipItem) -> std::cmp::Ordering {

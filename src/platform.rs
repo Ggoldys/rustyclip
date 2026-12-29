@@ -61,6 +61,7 @@ struct ListenerState {
 struct CaptureState {
     shared: Arc<AppShared>,
     state: Mutex<CaptureLoopState>,
+    hwnd_raw: isize,
 }
 
 #[cfg(test)]
@@ -243,6 +244,18 @@ struct CaptureLoopState {
     last_handled_seq: Option<u32>,
     retry_attempts: u32,
     retry_timer_active: bool,
+    retry_generation: u64,
+    retry_epoch: u64,
+}
+
+impl CaptureLoopState {
+    fn retry_valid(&self, epoch: u64) -> bool {
+        self.retry_timer_active && self.retry_epoch == epoch
+    }
+
+    fn retry_ticket_valid(&self, epoch: u64, generation: u64) -> bool {
+        self.retry_valid(epoch) && self.retry_generation == generation
+    }
 }
 
 pub fn log_line(msg: &str) {
@@ -283,6 +296,47 @@ fn report_spawn_failure(message: &str, error: &std::io::Error) {
     winutil::message_box_error("rustyclip", &text);
 }
 
+fn process_capture_job(shared: &AppShared, job: CaptureJob) -> bool {
+    if shared.paused.load(Ordering::Relaxed) {
+        return false;
+    }
+    let job_epoch = job.epoch;
+    if job_epoch != shared.current_epoch() {
+        return false;
+    }
+    let source_app = job.source_app;
+    #[cfg(test)]
+    let worker_started = std::time::Instant::now();
+    let mut processed = false;
+    if let Some(cap) = crate::clipboard::win::finish_capture(job.raw, &shared.capture_config) {
+        let kind = cap.kind;
+        let res = {
+            let _media_guard = shared
+                .media_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut core = shared.core.lock().unwrap_or_else(|e| e.into_inner());
+            if job_epoch != shared.current_epoch() {
+                None
+            } else {
+                Some(core.add_capture(cap, &shared.paths, source_app))
+            }
+        };
+        if let Some(res) = res {
+            processed = true;
+            if let Err(e) = res {
+                log_line(&format!("capture ({kind:?}): {e}"));
+            }
+            if shared.ui_visible.load(Ordering::Relaxed) {
+                shared.request_repaint();
+            }
+        }
+    }
+    #[cfg(test)]
+    probe::worker_elapsed(worker_started.elapsed());
+    processed
+}
+
 pub fn spawn_capture_worker(shared: Arc<AppShared>) {
     let shared_for_msg = shared.clone();
     let spawned = std::thread::Builder::new()
@@ -290,28 +344,7 @@ pub fn spawn_capture_worker(shared: Arc<AppShared>) {
         .spawn(move || {
             loop {
                 let job = shared.capture_queue.pop_blocking();
-                if shared.paused.load(Ordering::Relaxed) {
-                    continue;
-                }
-                #[cfg(test)]
-                let worker_started = std::time::Instant::now();
-                if let Some(cap) =
-                    crate::clipboard::win::finish_capture(job.raw, &shared.capture_config)
-                {
-                    let kind = cap.kind;
-                    let res = {
-                        let mut core = shared.core.lock().unwrap();
-                        core.add_capture(cap, &shared.paths, job.source_app)
-                    };
-                    if let Err(e) = res {
-                        log_line(&format!("capture ({kind:?}): {e}"));
-                    }
-                    if shared.ui_visible.load(Ordering::Relaxed) {
-                        shared.request_repaint();
-                    }
-                }
-                #[cfg(test)]
-                probe::worker_elapsed(worker_started.elapsed());
+                let _ = process_capture_job(&shared, job);
             }
         });
     if let Err(e) = spawned {
@@ -452,6 +485,7 @@ fn run_capture_listener(shared: Arc<AppShared>) -> Result<(), String> {
         let state = Arc::new(CaptureState {
             shared,
             state: Mutex::new(CaptureLoopState::default()),
+            hwnd_raw: winutil::hwnd_raw(hwnd),
         });
         let _ = CAPTURE_STATE.set(state);
         if let Err(e) = AddClipboardFormatListener(hwnd) {
@@ -472,26 +506,36 @@ fn run_capture_listener(shared: Arc<AppShared>) -> Result<(), String> {
 
 unsafe fn reset_capture_retry(hwnd: HWND, state: &mut CaptureLoopState) {
     state.retry_attempts = 0;
+    state.retry_epoch = 0;
+    state.retry_generation = state.retry_generation.wrapping_add(1);
     if state.retry_timer_active {
         let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
         state.retry_timer_active = false;
     }
 }
 
-unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState, reason: &str) {
+pub fn invalidate_capture_retry() {
+    let Some(st) = CAPTURE_STATE.get() else {
+        return;
+    };
+    unsafe {
+        let hwnd = winutil::hwnd_from_raw(st.hwnd_raw);
+        let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        reset_capture_retry(hwnd, &mut state);
+    }
+}
+
+unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState, reason: &str, epoch: u64) {
     let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
     if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
         log_line(&format!(
             "{reason} after {} retries; capture skipped",
             state.retry_attempts
         ));
-        state.retry_attempts = 0;
-        if state.retry_timer_active {
-            let _ = KillTimer(Some(hwnd), CAPTURE_RETRY_TIMER);
-            state.retry_timer_active = false;
-        }
+        reset_capture_retry(hwnd, &mut state);
     } else {
         state.retry_attempts += 1;
+        state.retry_epoch = epoch;
         if !state.retry_timer_active
             && SetTimer(Some(hwnd), CAPTURE_RETRY_TIMER, CAPTURE_RETRY_DELAY_MS, None) != 0
         {
@@ -500,12 +544,26 @@ unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState, reason: &str) {
     }
 }
 
-unsafe fn capture_attempt(hwnd: HWND) {
+unsafe fn capture_attempt(hwnd: HWND, retry_ticket: Option<(u64, u64)>) {
     #[cfg(test)]
     probe::attempt();
     let Some(st) = CAPTURE_STATE.get() else {
         return;
     };
+
+    let attempt_epoch = st.shared.current_epoch();
+    if let Some((ticket_generation, ticket_epoch)) = retry_ticket {
+        let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        let still_valid = state.retry_ticket_valid(ticket_epoch, ticket_generation)
+            && ticket_epoch == attempt_epoch;
+        if !still_valid {
+            if state.retry_timer_active || state.retry_attempts > 0 {
+                reset_capture_retry(hwnd, &mut state);
+            }
+            return;
+        }
+    }
+
     let owner_is_ours = GetClipboardOwner()
         .map(|owner| {
             let raw = winutil::hwnd_raw(owner);
@@ -552,8 +610,30 @@ unsafe fn capture_attempt(hwnd: HWND) {
         probe::snapshot_elapsed(started.elapsed());
         result
     };
+
+    let retry_invalidated = retry_ticket.is_some_and(|(generation, epoch)| {
+        let state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.retry_ticket_valid(epoch, generation)
+    });
+    let epoch_changed = attempt_epoch != st.shared.current_epoch();
+    if !matches!(
+        read_result,
+        ClipboardRead::Busy | ClipboardRead::Changed
+    ) && (epoch_changed || retry_invalidated)
+    {
+        let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+        reset_capture_retry(hwnd, &mut state);
+        return;
+    }
+
     match read_result {
         ClipboardRead::Captured { raw, seq } => {
+            if !st.shared.clipboard_seq_is_after_clear(seq) {
+                let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.last_handled_seq = Some(seq);
+                reset_capture_retry(hwnd, &mut state);
+                return;
+            }
             {
                 let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.last_handled_seq == Some(seq) {
@@ -578,6 +658,7 @@ unsafe fn capture_attempt(hwnd: HWND) {
                 let result = st.shared.capture_queue.push(CaptureJob {
                     raw,
                     source_app: source,
+                    epoch: attempt_epoch,
                 });
                 #[cfg(test)]
                 probe::push_elapsed(started.elapsed());
@@ -607,7 +688,12 @@ unsafe fn capture_attempt(hwnd: HWND) {
                         hwnd,
                         st,
                         &format!("capture spool write failed ({error})"),
+                        attempt_epoch,
                     );
+                }
+                CapturePushOutcome::Stale => {
+                    let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                    reset_capture_retry(hwnd, &mut state);
                 }
             }
         }
@@ -625,12 +711,12 @@ unsafe fn capture_attempt(hwnd: HWND) {
         ClipboardRead::Busy => {
             #[cfg(test)]
             probe::busy();
-            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing");
+            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing", attempt_epoch);
         }
         ClipboardRead::Changed => {
             #[cfg(test)]
             probe::changed();
-            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing");
+            schedule_capture_retry(hwnd, st, "clipboard unavailable or changing", attempt_epoch);
         }
     }
 }
@@ -647,13 +733,30 @@ unsafe extern "system" fn capture_wndproc(
             probe::notification();
             if let Some(st) = CAPTURE_STATE.get() {
                 let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.retry_attempts = 0;
+                reset_capture_retry(hwnd, &mut state);
             }
-            capture_attempt(hwnd);
+            capture_attempt(hwnd, None);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == CAPTURE_RETRY_TIMER => {
-            capture_attempt(hwnd);
+            if let Some(st) = CAPTURE_STATE.get() {
+                let ticket = {
+                    let state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.retry_valid(st.shared.current_epoch()) {
+                        Some((state.retry_generation, state.retry_epoch))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ticket) = ticket {
+                    capture_attempt(hwnd, Some(ticket));
+                } else {
+                    let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.retry_timer_active || state.retry_attempts > 0 {
+                        reset_capture_retry(hwnd, &mut state);
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1303,6 +1406,68 @@ mod capture_tests {
         }
 
         shutdown_capture_listener();
+        let _ = std::fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn retry_ticket_is_invalidated_by_clear_generation() {
+        let mut state = CaptureLoopState {
+            retry_timer_active: true,
+            retry_epoch: 7,
+            retry_generation: 3,
+            ..Default::default()
+        };
+        assert!(state.retry_ticket_valid(7, 3));
+
+        // invalidate_capture_retry() / reset_capture_retry()
+        state.retry_generation = 4;
+        state.retry_epoch = 0;
+        state.retry_timer_active = false;
+        assert!(!state.retry_ticket_valid(7, 3));
+
+        state.retry_timer_active = true;
+        state.retry_epoch = 8;
+        state.retry_generation = 5;
+        assert!(!state.retry_ticket_valid(7, 3));
+        assert!(state.retry_ticket_valid(8, 5));
+        assert!(!state.retry_ticket_valid(8, 4));
+    }
+
+    #[test]
+    fn old_job_after_clear_is_dropped_and_new_job_is_kept() {
+        let paths = temp_paths("epoch_clear");
+        let config = Config {
+            max_items: 100,
+            max_age_days: 0,
+            ..Config::default()
+        };
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, config, Vec::new());
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        let job = |text: &str, epoch: u64| CaptureJob {
+            raw: crate::clipboard::win::RawCapture::Text(text.to_string()),
+            source_app: None,
+            epoch,
+        };
+
+        let old_epoch = shared.current_epoch();
+        assert!(process_capture_job(&shared, job("before clear", old_epoch)));
+        shared.clear_history().unwrap();
+        assert_eq!(shared.current_epoch(), old_epoch + 1);
+        assert!(shared.core.lock().unwrap().items.is_empty());
+
+        // An old job (or a retry from the old epoch) finishing after clear is dropped.
+        assert!(!process_capture_job(&shared, job("old retry", old_epoch)));
+        assert!(shared.core.lock().unwrap().items.is_empty());
+
+        // A new capture stamped with the new epoch is kept.
+        assert!(process_capture_job(
+            &shared,
+            job("fresh after clear", shared.current_epoch())
+        ));
+        let items = &shared.core.lock().unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text.as_deref(), Some("fresh after clear"));
         let _ = std::fs::remove_dir_all(&paths.root);
     }
 }

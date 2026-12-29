@@ -9,10 +9,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use eframe::egui;
 use windows::Win32::Foundation::HWND;
 
-use crate::clipboard::win::{raw_capture_bytes, RawCapture, MAX_RAW_CAPTURE_BYTES};
+use crate::clipboard::win::{
+    clipboard_sequence_number, raw_capture_bytes, RawCapture, MAX_RAW_CAPTURE_BYTES,
+};
 use crate::config::Config;
 use crate::paths::Paths;
-use crate::store::Core;
+use crate::store::{clear_media_storage, ClearHistoryOutcome, Core};
 use crate::winutil::hwnd_from_raw;
 
 pub enum UiEvent {
@@ -24,6 +26,7 @@ pub enum UiEvent {
 pub struct CaptureJob {
     pub raw: RawCapture,
     pub source_app: Option<String>,
+    pub epoch: u64,
 }
 
 pub struct PasteDone {
@@ -39,13 +42,14 @@ pub enum CapturePushOutcome {
     Queued,
     Dropped,
     Retryable(String),
+    Stale,
 }
 
 const CAPTURE_QUEUE_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 const CAPTURE_QUEUE_MAX_MEMORY_JOBS: usize = 4096;
 const CAPTURE_QUEUE_SPOOL_LIMIT: usize = 256 * 1024 * 1024;
 const CAPTURE_QUEUE_MAX_SPOOL_FILES: usize = 4096;
-const SPILL_MAGIC: &[u8; 8] = b"RYCLQ001";
+const SPILL_MAGIC: &[u8; 8] = b"RYCLQ002";
 const MAX_SOURCE_APP_BYTES: usize = 4096;
 const MAX_SPOOL_FILES: usize = 1_000_000;
 const MAX_SPOOL_IMAGES: usize = 8;
@@ -86,8 +90,8 @@ pub struct CaptureQueueStats {
 
 enum QueuedEntry {
     Memory { job: CaptureJob, bytes: usize },
-    Spilling { id: u64 },
-    Disk { path: PathBuf, bytes: usize },
+    Spilling { id: u64, epoch: u64 },
+    Disk { path: PathBuf, bytes: usize, epoch: u64 },
 }
 
 struct QueueState {
@@ -96,6 +100,7 @@ struct QueueState {
     memory_jobs: usize,
     spool_bytes: usize,
     spool_files: usize,
+    min_epoch: u64,
     next_slot_id: u64,
     spilled_jobs: u64,
     dropped_jobs: u64,
@@ -140,6 +145,7 @@ impl CaptureQueue {
                 memory_jobs: 0,
                 spool_bytes: 0,
                 spool_files: 0,
+                min_epoch: 0,
                 next_slot_id: 0,
                 spilled_jobs: 0,
                 dropped_jobs: 0,
@@ -177,26 +183,24 @@ impl CaptureQueue {
         }
     }
 
-    fn record_drop(&self, bytes: usize) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.dropped_jobs = state.dropped_jobs.saturating_add(1);
-        state.dropped_bytes = state.dropped_bytes.saturating_add(bytes);
-    }
-
     pub fn push(&self, job: CaptureJob) -> CapturePushOutcome {
         let weight = raw_capture_bytes(&job.raw);
-        if weight > self.limits.memory_bytes {
-            self.record_drop(weight);
-            crate::platform::log_line(&format!(
-                "capture dropped: snapshot of {weight} bytes exceeds {}-byte memory limit",
-                self.limits.memory_bytes
-            ));
-            return CapturePushOutcome::Dropped;
-        }
-
         loop {
             let spill = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if job.epoch < state.min_epoch {
+                    return CapturePushOutcome::Stale;
+                }
+                if weight > self.limits.memory_bytes {
+                    state.dropped_jobs = state.dropped_jobs.saturating_add(1);
+                    state.dropped_bytes = state.dropped_bytes.saturating_add(weight);
+                    drop(state);
+                    crate::platform::log_line(&format!(
+                        "capture dropped: snapshot of {weight} bytes exceeds {}-byte memory limit",
+                        self.limits.memory_bytes
+                    ));
+                    return CapturePushOutcome::Dropped;
+                }
                 let fits_memory = state.memory_bytes.saturating_add(weight)
                     <= self.limits.memory_bytes
                     && state.memory_jobs < self.limits.memory_jobs;
@@ -245,6 +249,10 @@ impl CaptureQueue {
                     return CapturePushOutcome::Dropped;
                 }
 
+                let old_epoch = match &state.entries[idx] {
+                    QueuedEntry::Memory { job, .. } => job.epoch,
+                    _ => unreachable!(),
+                };
                 let slot_id = state.next_slot_id;
                 state.next_slot_id = state.next_slot_id.wrapping_add(1);
                 let path = self
@@ -252,7 +260,10 @@ impl CaptureQueue {
                     .join(format!("{}-{slot_id}.job", std::process::id()));
                 let old = std::mem::replace(
                     &mut state.entries[idx],
-                    QueuedEntry::Spilling { id: slot_id },
+                    QueuedEntry::Spilling {
+                        id: slot_id,
+                        epoch: old_epoch,
+                    },
                 );
                 let QueuedEntry::Memory {
                     job: old_job,
@@ -287,14 +298,30 @@ impl CaptureQueue {
                 old_bytes,
                 disk_bytes,
             } = spill;
+            let old_epoch = old_job.epoch;
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let marker_pos = state
                 .entries
                 .iter()
-                .position(|entry| matches!(entry, QueuedEntry::Spilling { id } if *id == slot_id));
+                .position(|entry| matches!(entry, QueuedEntry::Spilling { id, .. } if *id == slot_id));
             #[cfg(test)]
             {
                 state.spool_write_ns = state.spool_write_ns.saturating_add(write_ns);
+            }
+            if old_epoch < state.min_epoch {
+                // The history was cleared while this job was being spilled.
+                let _ = fs::remove_file(&path);
+                if let Some(pos) = marker_pos {
+                    state.entries.remove(pos);
+                }
+                state.spool_bytes = state.spool_bytes.saturating_sub(disk_bytes);
+                state.spool_files = state.spool_files.saturating_sub(1);
+                state.memory_bytes = state.memory_bytes.saturating_sub(old_bytes);
+                state.memory_jobs = state.memory_jobs.saturating_sub(1);
+                drop(state);
+                drop(old_job);
+                self.ready.notify_all();
+                continue;
             }
             match write_result {
                 Ok(()) => {
@@ -320,6 +347,7 @@ impl CaptureQueue {
                     state.entries[pos] = QueuedEntry::Disk {
                         path,
                         bytes: disk_bytes,
+                        epoch: old_epoch,
                     };
                     state.memory_bytes = state.memory_bytes.saturating_sub(old_bytes);
                     state.memory_jobs = state.memory_jobs.saturating_sub(1);
@@ -364,7 +392,7 @@ impl CaptureQueue {
                             state.memory_jobs = state.memory_jobs.saturating_sub(1);
                             break PoppedEntry::Memory(job);
                         }
-                        Some(QueuedEntry::Disk { path, bytes }) => {
+                        Some(QueuedEntry::Disk { path, bytes, .. }) => {
                             state.spool_bytes = state.spool_bytes.saturating_sub(bytes);
                             state.spool_files = state.spool_files.saturating_sub(1);
                             break PoppedEntry::Disk(path);
@@ -392,6 +420,62 @@ impl CaptureQueue {
         }
     }
 
+    pub fn discard_before_epoch(&self, min_epoch: u64) {
+        let mut files = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.min_epoch = state.min_epoch.max(min_epoch);
+            let threshold = state.min_epoch;
+            let mut retained = VecDeque::with_capacity(state.entries.len());
+            while let Some(entry) = state.entries.pop_front() {
+                match entry {
+                    QueuedEntry::Memory { job, bytes } => {
+                        if job.epoch < threshold {
+                            state.memory_bytes = state.memory_bytes.saturating_sub(bytes);
+                            state.memory_jobs = state.memory_jobs.saturating_sub(1);
+                        } else {
+                            retained.push_back(QueuedEntry::Memory { job, bytes });
+                        }
+                    }
+                    QueuedEntry::Disk {
+                        path,
+                        bytes,
+                        epoch,
+                    } => {
+                        if epoch < threshold {
+                            state.spool_bytes = state.spool_bytes.saturating_sub(bytes);
+                            state.spool_files = state.spool_files.saturating_sub(1);
+                            files.push(path);
+                        } else {
+                            retained.push_back(QueuedEntry::Disk {
+                                path,
+                                bytes,
+                                epoch,
+                            });
+                        }
+                    }
+                    QueuedEntry::Spilling { id, epoch } => {
+                        // The producer checks min_epoch when its spool write
+                        // completes and removes the marker itself.
+                        retained.push_back(QueuedEntry::Spilling { id, epoch });
+                    }
+                }
+            }
+            state.entries = retained;
+            self.ready.notify_all();
+        }
+        for path in files {
+            if let Err(e) = fs::remove_file(&path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    crate::platform::log_line(&format!(
+                        "failed to remove discarded capture spill {}: {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.state
@@ -403,7 +487,7 @@ impl CaptureQueue {
 }
 
 fn spool_size(job: &CaptureJob) -> usize {
-    let mut total = SPILL_MAGIC.len().saturating_add(2);
+    let mut total = SPILL_MAGIC.len().saturating_add(10);
     if let Some(source) = job.source_app.as_deref() {
         total = total.saturating_add(8).saturating_add(source.len());
     }
@@ -484,6 +568,7 @@ fn take_count(data: &[u8], pos: &mut usize, limit: usize) -> io::Result<usize> {
 fn spool_write(path: &Path, job: &CaptureJob) -> io::Result<()> {
     let mut buffer = Vec::with_capacity(spool_size(job));
     buffer.extend_from_slice(SPILL_MAGIC);
+    buffer.extend_from_slice(&job.epoch.to_le_bytes());
     match job.source_app.as_deref() {
         Some(source) => {
             buffer.push(1);
@@ -524,6 +609,7 @@ fn spool_read(path: &Path) -> io::Result<CaptureJob> {
         return Err(invalid_data("bad capture spool magic"));
     }
     pos += SPILL_MAGIC.len();
+    let epoch = take_u64(&data, &mut pos)?;
     let source_app = match take_u8(&data, &mut pos)? {
         0 => None,
         1 => Some(
@@ -569,7 +655,11 @@ fn spool_read(path: &Path) -> io::Result<CaptureJob> {
     if raw_capture_bytes(&raw) > MAX_RAW_CAPTURE_BYTES {
         return Err(invalid_data("spooled capture exceeds size limit"));
     }
-    Ok(CaptureJob { raw, source_app })
+    Ok(CaptureJob {
+        raw,
+        source_app,
+        epoch,
+    })
 }
 
 pub struct AppShared {
@@ -580,6 +670,9 @@ pub struct AppShared {
     pub capture_queue: CaptureQueue,
     pub paste_tx: Sender<PasteDone>,
     pub paste_generation: AtomicU64,
+    pub history_epoch: AtomicU64,
+    pub cleared_clipboard_seq: AtomicU64,
+    pub media_lock: Mutex<()>,
     pub ctx: Mutex<Option<egui::Context>>,
     pub ui_visible: AtomicBool,
     pub paused: AtomicBool,
@@ -602,6 +695,9 @@ impl AppShared {
             capture_queue,
             paste_tx,
             paste_generation: AtomicU64::new(0),
+            history_epoch: AtomicU64::new(0),
+            cleared_clipboard_seq: AtomicU64::new(0),
+            media_lock: Mutex::new(()),
             ctx: Mutex::new(None),
             ui_visible: AtomicBool::new(false),
             paused: AtomicBool::new(paused),
@@ -618,6 +714,50 @@ impl AppShared {
 
     pub fn cancel_pending_paste(&self) {
         self.paste_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn current_epoch(&self) -> u64 {
+        self.history_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn clipboard_seq_is_after_clear(&self, seq: u32) -> bool {
+        let stored = self.cleared_clipboard_seq.load(Ordering::Acquire);
+        if stored == 0 {
+            return true;
+        }
+        let floor = (stored - 1) as u32;
+        let diff = seq.wrapping_sub(floor);
+        diff != 0 && diff < 0x8000_0000
+    }
+
+    pub fn clear_history(&self) -> Result<ClearHistoryOutcome, String> {
+        let _media_guard = self.media_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (removed, new_epoch) = {
+            let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+            core.store.clear_all()?;
+            let seq = clipboard_sequence_number();
+            self.cleared_clipboard_seq
+                .store(u64::from(seq) + 1, Ordering::Release);
+            let new_epoch = self
+                .history_epoch
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            let removed = core.items.len();
+            core.items.clear();
+            core.revision += 1;
+            (removed, new_epoch)
+        };
+        let file_errors = clear_media_storage(&self.paths);
+        for err in &file_errors {
+            crate::platform::log_line(&format!("clear history: {err}"));
+        }
+        drop(_media_guard);
+        self.capture_queue.discard_before_epoch(new_epoch);
+        crate::platform::invalidate_capture_retry();
+        Ok(ClearHistoryOutcome {
+            removed,
+            file_errors,
+        })
     }
 
     pub fn send_event(&self, ev: UiEvent) {
@@ -645,6 +785,10 @@ impl AppShared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+
+    use crate::history::{Captured, ClipItem, ClipKind};
+    use crate::store::Store;
 
     fn temp_spool(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -656,10 +800,46 @@ mod tests {
         dir
     }
 
+    fn test_paths(tag: &str) -> Paths {
+        let root = std::env::temp_dir().join(format!(
+            "rustyclip_shared_{tag}_{}_{}",
+            std::process::id(),
+            crate::history::now_ms()
+        ));
+        let paths = Paths::from_root(root);
+        paths.ensure().unwrap();
+        paths
+    }
+
+    fn text_capture(text: &str) -> Captured {
+        Captured {
+            kind: ClipKind::Text,
+            text: Some(text.to_string()),
+            png: None,
+            thumb_png: None,
+            files: Vec::new(),
+        }
+    }
+
+    fn image_capture(png: &[u8], thumb: &[u8]) -> Captured {
+        Captured {
+            kind: ClipKind::Image,
+            text: None,
+            png: Some(png.to_vec()),
+            thumb_png: Some(thumb.to_vec()),
+            files: Vec::new(),
+        }
+    }
+
     fn text_job(text: &str) -> CaptureJob {
+        text_job_with_epoch(text, 0)
+    }
+
+    fn text_job_with_epoch(text: &str, epoch: u64) -> CaptureJob {
         CaptureJob {
             raw: RawCapture::Text(text.to_string()),
             source_app: None,
+            epoch,
         }
     }
 
@@ -776,14 +956,17 @@ mod tests {
             CaptureJob {
                 raw: RawCapture::Text("line1\nline2".to_string()),
                 source_app: Some("app.exe".to_string()),
+                epoch: 7,
             },
             CaptureJob {
                 raw: RawCapture::Files(vec!["C:\\a\nb.txt".to_string(), "D:\\c.txt".to_string()]),
                 source_app: None,
+                epoch: 0,
             },
             CaptureJob {
                 raw: RawCapture::Image(vec![vec![1, 2, 3], vec![4, 5, 6, 7]]),
                 source_app: Some("paint.exe".to_string()),
+                epoch: 42,
             },
         ];
         for (i, job) in jobs.iter().enumerate() {
@@ -792,6 +975,7 @@ mod tests {
             assert_eq!(fs::metadata(&path).unwrap().len(), spool_size(job) as u64);
             let loaded = spool_read(&path).unwrap();
             assert_eq!(loaded.source_app, job.source_app);
+            assert_eq!(loaded.epoch, job.epoch);
             match (&loaded.raw, &job.raw) {
                 (RawCapture::Text(a), RawCapture::Text(b)) => assert_eq!(a, b),
                 (RawCapture::Files(a), RawCapture::Files(b)) => assert_eq!(a, b),
@@ -818,6 +1002,7 @@ mod tests {
             assert_queued(queue.push(CaptureJob {
                 raw: RawCapture::Text(text),
                 source_app: None,
+                epoch: 0,
             }));
         }
         let push_elapsed = push_started.elapsed();
@@ -852,5 +1037,273 @@ mod tests {
             final_stats.spool_files
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_before_epoch_removes_old_memory_and_spool_and_preserves_new() {
+        let dir = temp_spool("discard_epoch");
+        let queue = CaptureQueue::with_limits(dir.clone(), limits(8, 2, 1 << 20, 16));
+        assert_queued(queue.push(text_job_with_epoch("aaaa", 0)));
+        assert_queued(queue.push(text_job_with_epoch("bbbb", 0)));
+        assert_queued(queue.push(text_job_with_epoch("cccc", 1)));
+        assert_eq!(queue.stats().spool_files, 1);
+        queue.discard_before_epoch(1);
+        let stats = queue.stats();
+        assert_eq!(stats.memory_jobs, 1);
+        assert_eq!(stats.memory_bytes, 4);
+        assert_eq!(stats.spool_files, 0);
+        assert_eq!(stats.spool_bytes, 0);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let job = queue.pop_blocking();
+        assert_eq!(job.epoch, 1);
+        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "cccc"));
+        assert!(queue.is_empty());
+        assert_eq!(
+            queue.push(text_job_with_epoch("old", 0)),
+            CapturePushOutcome::Stale
+        );
+        assert_queued(queue.push(text_job_with_epoch("fresh", 1)));
+        let job = queue.pop_blocking();
+        assert_eq!(job.epoch, 1);
+        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "fresh"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discard_before_epoch_handles_corrupted_spool_file() {
+        let dir = temp_spool("corrupt_spool");
+        let queue = CaptureQueue::with_limits(dir.clone(), limits(4, 1, 1 << 20, 16));
+        assert_queued(queue.push(text_job_with_epoch("aaaa", 0)));
+        assert_queued(queue.push(text_job_with_epoch("bbbb", 0)));
+        let spilled = fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::write(&spilled, b"corrupted spool contents").unwrap();
+        queue.discard_before_epoch(1);
+        assert!(queue.is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let stats = queue.stats();
+        assert_eq!(stats.memory_bytes, 0);
+        assert_eq!(stats.spool_bytes, 0);
+        assert_eq!(stats.spool_files, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_and_discard_race_preserves_new_and_rejects_old() {
+        let dir = temp_spool("push_discard_race");
+        let queue = Arc::new(CaptureQueue::with_limits(
+            dir.clone(),
+            limits(1 << 20, 64, 1 << 20, 16),
+        ));
+        assert_queued(queue.push(text_job_with_epoch("old", 0)));
+        let barrier = Arc::new(Barrier::new(2));
+        let pusher_queue = queue.clone();
+        let pusher_barrier = barrier.clone();
+        let pusher = std::thread::spawn(move || {
+            pusher_barrier.wait();
+            assert_queued(pusher_queue.push(text_job_with_epoch("new", 1)));
+        });
+        barrier.wait();
+        queue.discard_before_epoch(1);
+        pusher.join().unwrap();
+
+        let job = queue.pop_blocking();
+        assert_eq!(job.epoch, 1);
+        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "new"));
+        assert!(queue.is_empty());
+        assert_eq!(
+            queue.push(text_job_with_epoch("late-old", 0)),
+            CapturePushOutcome::Stale
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_history_removes_items_files_and_orphans_but_not_unrelated() {
+        let paths = test_paths("clear_all");
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, Config::default(), Vec::new());
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        let image_files = {
+            let mut core = shared.core.lock().unwrap();
+            core.add_capture(text_capture("pinned text"), &paths, None)
+                .unwrap();
+            let pinned_id = core.items[0].id;
+            core.toggle_pin(pinned_id);
+            core.add_capture(image_capture(b"png-bytes", b"thumb-bytes"), &paths, None)
+                .unwrap();
+            let image = core.items.iter().find(|i| i.kind == ClipKind::Image).unwrap();
+            (
+                image.image_file.clone().unwrap(),
+                image.thumb_file.clone().unwrap(),
+            )
+        };
+        let image_path = paths.image_path_checked(&image_files.0).unwrap();
+        let thumb_path = paths.thumb_path_checked(&image_files.1).unwrap();
+        assert!(image_path.exists());
+        assert!(thumb_path.exists());
+
+        let orphan_name = format!("{}.png", "a".repeat(64));
+        let orphan_image = paths.images.join(&orphan_name);
+        let orphan_thumb = paths.thumbs.join(&orphan_name);
+        fs::write(&orphan_image, b"orphan image").unwrap();
+        fs::write(&orphan_thumb, b"orphan thumb").unwrap();
+        let keep_image = paths.images.join("notes.txt");
+        let keep_thumb = paths.thumbs.join("readme.txt");
+        fs::write(&keep_image, b"keep").unwrap();
+        fs::write(&keep_thumb, b"keep").unwrap();
+
+        assert_queued(shared.capture_queue.push(text_job_with_epoch(
+            "pending",
+            shared.current_epoch(),
+        )));
+        let outcome = shared.clear_history().unwrap();
+        assert_eq!(outcome.removed, 2);
+        assert!(outcome.file_errors.is_empty(), "{:?}", outcome.file_errors);
+        assert!(shared.core.lock().unwrap().items.is_empty());
+        assert_eq!(shared.current_epoch(), 1);
+        assert!(shared.capture_queue.is_empty());
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert!(reloaded.is_empty());
+        assert!(!image_path.exists());
+        assert!(!thumb_path.exists());
+        assert!(!orphan_image.exists());
+        assert!(!orphan_thumb.exists());
+        assert!(keep_image.exists());
+        assert!(keep_thumb.exists());
+        assert_eq!(
+            shared.capture_queue.push(text_job_with_epoch("old", 0)),
+            CapturePushOutcome::Stale
+        );
+
+        // Clearing an already empty history still runs orphan cleanup and
+        // invalidates the queue/epochs.
+        let orphan_again = paths.images.join(format!("{}.png", "b".repeat(64)));
+        fs::write(&orphan_again, b"orphan").unwrap();
+        let outcome = shared.clear_history().unwrap();
+        assert_eq!(outcome.removed, 0);
+        assert!(outcome.file_errors.is_empty());
+        assert!(!orphan_again.exists());
+        assert!(keep_image.exists());
+        assert_eq!(shared.current_epoch(), 2);
+        assert_queued(shared.capture_queue.push(text_job_with_epoch(
+            "fresh",
+            shared.current_epoch(),
+        )));
+        let job = shared.capture_queue.pop_blocking();
+        assert_eq!(job.epoch, 2);
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn clear_history_continues_after_file_delete_error() {
+        let paths = test_paths("clear_file_error");
+        let bad_name = format!("{}.png", "c".repeat(64));
+        let good_name = format!("{}.png", "d".repeat(64));
+        fs::create_dir_all(paths.images.join(&bad_name)).unwrap();
+        fs::write(paths.images.join(&good_name), b"good").unwrap();
+        fs::write(paths.images.join("keep.txt"), b"keep").unwrap();
+
+        let store = Store::open(&paths.db).unwrap();
+        let id = store
+            .insert_item(&ClipItem {
+                id: 0,
+                kind: ClipKind::Image,
+                hash: "hash".to_string(),
+                created_at: 1,
+                last_used_at: 1,
+                pinned: true,
+                source_app: None,
+                text: None,
+                image_file: Some(bad_name.clone()),
+                thumb_file: Some(good_name.clone()),
+                files: Vec::new(),
+            })
+            .unwrap();
+        assert!(id > 0);
+        let items = Store::open(&paths.db).unwrap().load_items().unwrap();
+        let core = Core::new(Store::open(&paths.db).unwrap(), Config::default(), items);
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        let revision_before = shared.core.lock().unwrap().revision;
+
+        let outcome = shared.clear_history().unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(
+            !outcome.file_errors.is_empty(),
+            "expected an error for the directory named like a PNG"
+        );
+        let core = shared.core.lock().unwrap();
+        assert!(core.items.is_empty());
+        assert!(core.revision > revision_before);
+        drop(core);
+        let reloaded = Store::open(&paths.db).unwrap().load_items().unwrap();
+        assert!(reloaded.is_empty());
+        assert!(paths.images.join(&bad_name).is_dir());
+        assert!(!paths.images.join(&good_name).exists());
+        assert!(paths.images.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn clear_history_db_failure_leaves_state_files_and_queue_untouched() {
+        let paths = test_paths("clear_db_failure");
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, Config::default(), Vec::new());
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        let image_path = {
+            let mut core = shared.core.lock().unwrap();
+            core.add_capture(text_capture("keep"), &paths, None).unwrap();
+            core.add_capture(image_capture(b"png", b"thumb"), &paths, None)
+                .unwrap();
+            let image = core.items.iter().find(|i| i.kind == ClipKind::Image).unwrap();
+            paths
+                .image_path_checked(image.image_file.as_deref().unwrap())
+                .unwrap()
+        };
+        assert_queued(shared.capture_queue.push(text_job_with_epoch(
+            "pending",
+            shared.current_epoch(),
+        )));
+        let conn = rusqlite::Connection::open(&paths.db).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER block_clear BEFORE DELETE ON items
+             BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let epoch_before = shared.current_epoch();
+        let revision_before = shared.core.lock().unwrap().revision;
+        assert!(shared.clear_history().is_err());
+        assert_eq!(shared.current_epoch(), epoch_before);
+        assert_eq!(shared.core.lock().unwrap().revision, revision_before);
+        assert_eq!(shared.core.lock().unwrap().items.len(), 2);
+        assert!(image_path.exists());
+        let job = shared.capture_queue.pop_blocking();
+        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "pending"));
+        let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn clipboard_sequence_floor_rejects_old_clipboard() {
+        let paths = test_paths("sequence_floor");
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, Config::default(), Vec::new());
+        let (shared, _events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+        assert!(shared.clipboard_seq_is_after_clear(0));
+        shared.cleared_clipboard_seq.store(101, Ordering::Release);
+        assert!(!shared.clipboard_seq_is_after_clear(100));
+        assert!(!shared.clipboard_seq_is_after_clear(99));
+        assert!(shared.clipboard_seq_is_after_clear(101));
+        shared
+            .cleared_clipboard_seq
+            .store(u64::from(u32::MAX) + 1, Ordering::Release);
+        assert!(shared.clipboard_seq_is_after_clear(0));
+        let _ = fs::remove_dir_all(&paths.root);
     }
 }

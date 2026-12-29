@@ -122,6 +122,7 @@ enum Action {
     Paste { row: usize, copy_only: bool },
     TogglePin(usize),
     Delete(usize),
+    ClearHistory,
 }
 
 pub struct RustyClipApp {
@@ -139,6 +140,8 @@ pub struct RustyClipApp {
     focus_search: bool,
     scroll_to_selected: bool,
     status: Option<String>,
+    status_ok: bool,
+    confirm_clear: bool,
     autostart: bool,
     armed: bool,
     show_frames: u32,
@@ -176,6 +179,8 @@ impl RustyClipApp {
             focus_search: false,
             scroll_to_selected: false,
             status: None,
+            status_ok: false,
+            confirm_clear: false,
             autostart: crate::platform::autostart_enabled(),
             armed: false,
             show_frames: 0,
@@ -248,6 +253,8 @@ impl RustyClipApp {
         self.view = View::History;
         self.selected = 0;
         self.status = None;
+        self.status_ok = false;
+        self.confirm_clear = false;
         self.autostart = crate::platform::autostart_enabled();
         self.focus_search = true;
         self.scroll_to_selected = true;
@@ -265,6 +272,7 @@ impl RustyClipApp {
         if self.pending_paste.take().is_some() {
             self.shared.cancel_pending_paste();
         }
+        self.confirm_clear = false;
         // Park off-screen first: pending repaint timers must fire while the window
         // is still paintable, otherwise eframe's event loop spins on ControlFlow::Poll.
         ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
@@ -299,6 +307,11 @@ impl RustyClipApp {
                         self.textures.remove(t);
                     }
                     {
+                        let _media_guard = self
+                            .shared
+                            .media_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let mut core = self.shared.core.lock().unwrap();
                         core.delete(id, &self.shared.paths);
                     }
@@ -311,6 +324,33 @@ impl RustyClipApp {
                     self.scroll_to_selected = true;
                     ctx.request_repaint();
                 }
+            }
+            Action::ClearHistory => {
+                let lang = {
+                    let core = self.shared.core.lock().unwrap();
+                    core.config.lang()
+                };
+                match self.shared.clear_history() {
+                    Ok(_) => {
+                        self.rows.clear();
+                        self.rows_rev = 0;
+                        self.textures.clear();
+                        self.query.clear();
+                        self.filter = Filter::All;
+                        self.selected = 0;
+                        self.scroll_to_selected = false;
+                        self.confirm_clear = false;
+                        self.status = Some(lang.strings().history_cleared.to_string());
+                        self.status_ok = true;
+                        self.ensure_rows();
+                    }
+                    Err(e) => {
+                        self.confirm_clear = false;
+                        self.status = Some(format!("{}: {e}", lang.strings().err_clear_history));
+                        self.status_ok = false;
+                    }
+                }
+                ctx.request_repaint();
             }
         }
     }
@@ -327,6 +367,7 @@ impl RustyClipApp {
         let generation = self.shared.next_paste_generation();
         self.pending_paste = Some(generation);
         self.status = None;
+        self.status_ok = false;
         if let Err(e) = crate::platform::spawn_paste_prepare(
             self.shared.clone(),
             generation,
@@ -339,6 +380,7 @@ impl RustyClipApp {
             self.pending_paste = None;
             self.shared.cancel_pending_paste();
             self.status = Some(format!("{}: {e}", lang.strings().err_spawn_paste));
+            self.status_ok = false;
             ctx.request_repaint();
         }
     }
@@ -368,6 +410,7 @@ impl RustyClipApp {
                 }
                 Err(e) => {
                     self.status = Some(e);
+                    self.status_ok = false;
                     ctx.request_repaint();
                 }
             }
@@ -385,6 +428,11 @@ impl RustyClipApp {
         });
         let pin = command_key_pressed(ctx, egui::Key::P);
         let del = command_key_pressed(ctx, egui::Key::Delete);
+        if escape && self.view == View::Settings && self.confirm_clear {
+            self.confirm_clear = false;
+            ctx.request_repaint();
+            return None;
+        }
         if escape {
             if self.view == View::Settings {
                 self.view = View::History;
@@ -488,6 +536,8 @@ impl eframe::App for RustyClipApp {
                 focus_search,
                 scroll_to_selected,
                 status,
+                status_ok,
+                confirm_clear,
                 autostart,
                 ..
             } = self;
@@ -532,16 +582,17 @@ impl eframe::App for RustyClipApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let gear = icon_button(ui, "⚙", *view == View::Settings);
-                                    if gear.clicked() {
-                                        *view = if *view == View::Settings {
-                                            View::History
-                                        } else {
-                                            View::Settings
-                                        };
-                                        if *view == View::History {
-                                            *focus_search = true;
+                                        if gear.clicked() {
+                                            *view = if *view == View::Settings {
+                                                View::History
+                                            } else {
+                                                View::Settings
+                                            };
+                                            *confirm_clear = false;
+                                            if *view == View::History {
+                                                *focus_search = true;
+                                            }
                                         }
-                                    }
                                     if *view == View::History {
                                         ui.add_space(2.0);
                                         ui.label(
@@ -573,6 +624,38 @@ impl eframe::App for RustyClipApp {
                             new_lang = Some(l);
                         }
                     });
+                    ui.add_space(18.0);
+                    if *confirm_clear {
+                        ui.label(
+                            RichText::new(t.clear_history_warning)
+                                .size(11.5)
+                                .color(Color32::from_rgb(235, 170, 170)),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(t.cancel).clicked() {
+                                *confirm_clear = false;
+                            }
+                            ui.add_space(6.0);
+                            let clear_button = egui::Button::new(
+                                RichText::new(t.clear_history_action).color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(160, 52, 52));
+                            if ui.add(clear_button).clicked() {
+                                *confirm_clear = false;
+                                action = Some(Action::ClearHistory);
+                            }
+                        });
+                    } else {
+                        let clear_button = egui::Button::new(
+                            RichText::new(t.clear_history)
+                                .color(Color32::from_rgb(235, 140, 140)),
+                        )
+                        .fill(Color32::from_rgb(45, 30, 34));
+                        if ui.add(clear_button).clicked() {
+                            *confirm_clear = true;
+                        }
+                    }
                 } else {
                 let search_frame = egui::Frame::none()
                     .fill(Color32::from_rgb(37, 38, 49))
@@ -885,13 +968,13 @@ impl eframe::App for RustyClipApp {
 
                 }
                 if let Some(s) = status.as_ref() {
+                    let color = if *status_ok {
+                        Color32::from_rgb(120, 200, 140)
+                    } else {
+                        Color32::from_rgb(235, 110, 110)
+                    };
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(s)
-                                .color(Color32::from_rgb(235, 110, 110))
-                                .size(11.0),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(s).color(color).size(11.0)).truncate(),
                     );
                 }
             });

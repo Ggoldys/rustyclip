@@ -70,6 +70,10 @@ fn open_clipboard_with_lock(
     None
 }
 
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
 fn is_format_available(fmt: u32) -> bool {
     unsafe { IsClipboardFormatAvailable(fmt).is_ok() }
 }
