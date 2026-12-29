@@ -113,7 +113,7 @@ struct QueueState {
 
 enum PoppedEntry {
     Memory(CaptureJob),
-    Disk(PathBuf),
+    Disk { path: PathBuf, epoch: u64 },
 }
 
 struct SpillTask {
@@ -376,9 +376,10 @@ impl CaptureQueue {
 
     pub fn pop_blocking(&self) -> CaptureJob {
         loop {
-            let popped = {
+            let (popped, stale_files) = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
+                let mut stale_files = Vec::new();
+                let popped = loop {
                     if matches!(state.entries.front(), Some(QueuedEntry::Spilling { .. })) {
                         state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
                         continue;
@@ -390,24 +391,66 @@ impl CaptureQueue {
                         Some(QueuedEntry::Memory { job, bytes }) => {
                             state.memory_bytes = state.memory_bytes.saturating_sub(bytes);
                             state.memory_jobs = state.memory_jobs.saturating_sub(1);
-                            break PoppedEntry::Memory(job);
+                            if job.epoch < state.min_epoch {
+                                continue;
+                            }
+                            break Some(PoppedEntry::Memory(job));
                         }
-                        Some(QueuedEntry::Disk { path, bytes, .. }) => {
+                        Some(QueuedEntry::Disk {
+                            path,
+                            bytes,
+                            epoch,
+                        }) => {
                             state.spool_bytes = state.spool_bytes.saturating_sub(bytes);
                             state.spool_files = state.spool_files.saturating_sub(1);
-                            break PoppedEntry::Disk(path);
+                            if epoch < state.min_epoch {
+                                stale_files.push(path);
+                                break None;
+                            }
+                            break Some(PoppedEntry::Disk { path, epoch });
                         }
                         Some(QueuedEntry::Spilling { .. }) => unreachable!(),
                     }
+                };
+                (popped, stale_files)
+            };
+            for path in stale_files {
+                if let Err(e) = fs::remove_file(&path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        crate::platform::log_line(&format!(
+                            "failed to remove stale capture spill {}: {e}",
+                            path.display()
+                        ));
+                    }
                 }
+            }
+            let Some(popped) = popped else {
+                continue;
             };
             match popped {
                 PoppedEntry::Memory(job) => return job,
-                PoppedEntry::Disk(path) => {
+                PoppedEntry::Disk { path, epoch } => {
                     let result = spool_read(&path);
                     let _ = fs::remove_file(&path);
                     match result {
-                        Ok(job) => return job,
+                        Ok(job) => {
+                            let min_epoch = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .min_epoch;
+                            if job.epoch != epoch || job.epoch < min_epoch {
+                                crate::platform::log_line(&format!(
+                                    "discarding outdated capture spill {} (job epoch {}, entry epoch {}, min epoch {})",
+                                    path.display(),
+                                    job.epoch,
+                                    epoch,
+                                    min_epoch
+                                ));
+                                continue;
+                            }
+                            return job;
+                        }
                         Err(e) => {
                             crate::platform::log_line(&format!(
                                 "failed to read capture spill {}: {e}",
@@ -1287,6 +1330,58 @@ mod tests {
         let job = shared.capture_queue.pop_blocking();
         assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "pending"));
         let _ = fs::remove_dir_all(&paths.root);
+    }
+
+    #[test]
+    fn pop_blocking_skips_stale_memory_and_disk_entries() {
+        let dir = temp_spool("pop_stale");
+        let queue = CaptureQueue::with_limits(dir.clone(), limits(1 << 20, 64, 1 << 20, 16));
+        let stale_mem = text_job_with_epoch("stale-mem", 4);
+        let stale_mem_bytes = raw_capture_bytes(&stale_mem.raw);
+        let stale_after_read_path = dir.join("stale-after-read.job");
+        let stale_after_read_job = text_job_with_epoch("stale-after-read", 4);
+        spool_write(&stale_after_read_path, &stale_after_read_job).unwrap();
+        let stale_after_read_bytes = spool_size(&stale_after_read_job);
+        let stale_entry_path = dir.join("stale-entry.job");
+        let stale_entry_job = text_job_with_epoch("stale-entry", 4);
+        spool_write(&stale_entry_path, &stale_entry_job).unwrap();
+        let stale_entry_bytes = spool_size(&stale_entry_job);
+        {
+            let mut state = queue.state.lock().unwrap();
+            state.min_epoch = 5;
+            state.entries.push_back(QueuedEntry::Memory {
+                job: stale_mem,
+                bytes: stale_mem_bytes,
+            });
+            state.memory_bytes = stale_mem_bytes;
+            state.memory_jobs = 1;
+            // Entry claims epoch 5, but its spool file contains epoch 4: the
+            // watermark must be re-checked after reading the file.
+            state.entries.push_back(QueuedEntry::Disk {
+                path: stale_after_read_path.clone(),
+                bytes: stale_after_read_bytes,
+                epoch: 5,
+            });
+            state.entries.push_back(QueuedEntry::Disk {
+                path: stale_entry_path.clone(),
+                bytes: stale_entry_bytes,
+                epoch: 4,
+            });
+            state.spool_bytes = stale_after_read_bytes + stale_entry_bytes;
+            state.spool_files = 2;
+        }
+        assert_queued(queue.push(text_job_with_epoch("fresh", 5)));
+        let job = queue.pop_blocking();
+        assert_eq!(job.epoch, 5);
+        assert!(matches!(job.raw, RawCapture::Text(ref s) if s == "fresh"));
+        assert!(!stale_after_read_path.exists());
+        assert!(!stale_entry_path.exists());
+        assert!(queue.is_empty());
+        let stats = queue.stats();
+        assert_eq!(stats.memory_bytes, 0);
+        assert_eq!(stats.spool_bytes, 0);
+        assert_eq!(stats.spool_files, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -364,6 +364,10 @@ fn load_paste_image(shared: &AppShared, item: &ClipItem, lang: Lang) -> Result<O
     if item.kind != ClipKind::Image {
         return Ok(None);
     }
+    let _media_guard = shared
+        .media_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let t = lang.strings();
     let path = item
         .image_file
@@ -527,6 +531,12 @@ pub fn invalidate_capture_retry() {
 
 unsafe fn schedule_capture_retry(hwnd: HWND, st: &CaptureState, reason: &str, epoch: u64) {
     let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
+    if epoch != st.shared.current_epoch() {
+        // History was cleared after this attempt had already started. Do not
+        // arm a retry timer for the old epoch.
+        reset_capture_retry(hwnd, &mut state);
+        return;
+    }
     if state.retry_attempts >= CAPTURE_MAX_RETRY_ATTEMPTS {
         log_line(&format!(
             "{reason} after {} retries; capture skipped",
@@ -616,11 +626,7 @@ unsafe fn capture_attempt(hwnd: HWND, retry_ticket: Option<(u64, u64)>) {
         !state.retry_ticket_valid(epoch, generation)
     });
     let epoch_changed = attempt_epoch != st.shared.current_epoch();
-    if !matches!(
-        read_result,
-        ClipboardRead::Busy | ClipboardRead::Changed
-    ) && (epoch_changed || retry_invalidated)
-    {
+    if epoch_changed || retry_invalidated {
         let mut state = st.state.lock().unwrap_or_else(|e| e.into_inner());
         reset_capture_retry(hwnd, &mut state);
         return;
