@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM,
-    LRESULT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, ERROR_MORE_DATA, ERROR_SUCCESS,
+    HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::DataExchange::{
@@ -19,7 +19,9 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
@@ -786,29 +788,31 @@ pub fn spawn_listener(shared: Arc<AppShared>) {
     let shared_for_msg = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("rustyclip-listener".to_string())
-        .spawn(move || {
-            if let Err(e) = run_listener(shared) {
-                log_line(&format!("listener failed: {e}"));
+        .spawn(move || loop {
+            if shared.shutting_down.load(Ordering::Relaxed) {
+                break;
             }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_listener(shared.clone())
+            }));
+            match result {
+                Ok(Ok(())) => log_line("listener loop exited unexpectedly"),
+                Ok(Err(e)) => log_line(&format!("listener failed: {e}")),
+                Err(_) => log_line("listener panicked"),
+            }
+            if shared.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            sleep(Duration::from_millis(500));
         });
     if let Err(e) = spawned {
-        let msg = {
-            let lang = shared_for_msg
-                .core
-                .lock()
-                .map(|core| core.config.lang())
-                .unwrap_or(Lang::Ru);
-            lang.strings().err_spawn_listener
-        };
+        let msg = shared_for_msg.capture_config.lang().strings().err_spawn_listener;
         report_spawn_failure(msg, &e);
     }
 }
 
 fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
-    let cfg = {
-        let core = shared.core.lock().map_err(|e| e.to_string())?;
-        core.config.clone()
-    };
+    let cfg = shared.capture_config.clone();
 
     unsafe {
         let hmodule = GetModuleHandleW(None).map_err(|e| e.to_string())?;
@@ -829,7 +833,7 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
             hIconSm: HICON::default(),
         };
         let atom = RegisterClassExW(&wc);
-        if atom == 0 {
+        if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(format!("RegisterClassExW failed: {:?}", GetLastError()));
         }
 
@@ -925,6 +929,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1123,6 +1128,7 @@ fn on_menu_command(hwnd: HWND, id: usize) {
             open_path(&st.shared.paths.config);
         }
         MENU_EXIT => {
+            st.shared.shutting_down.store(true, Ordering::Relaxed);
             st.shared.send_event(UiEvent::Quit);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));

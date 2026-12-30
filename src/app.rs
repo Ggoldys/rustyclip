@@ -275,6 +275,7 @@ impl RustyClipApp {
                 UiEvent::Show => self.on_show(ctx),
                 UiEvent::Hide => self.hide(ctx, true),
                 UiEvent::Quit => {
+                    self.shared.shutting_down.store(true, Ordering::Relaxed);
                     let hwnd = self.shared.ui_window();
                     if !crate::winutil::is_window_visible(hwnd) {
                         // Close is processed on the next frame; a hidden window
