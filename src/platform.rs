@@ -786,21 +786,28 @@ unsafe extern "system" fn capture_wndproc(
 
 pub fn spawn_listener(shared: Arc<AppShared>) {
     let shared_for_msg = shared.clone();
+    // ListenerState lives for the whole process; only the window/message loop is
+    // recreated by the supervisor below.
+    let state = Arc::new(ListenerState {
+        hotkey_label: shared.capture_config.hotkey.clone(),
+        shared,
+    });
+    let _ = STATE.set(state.clone());
     let spawned = std::thread::Builder::new()
         .name("rustyclip-listener".to_string())
         .spawn(move || loop {
-            if shared.shutting_down.load(Ordering::Relaxed) {
+            if state.shared.shutting_down.load(Ordering::Relaxed) {
                 break;
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_listener(shared.clone())
+                run_listener(state.clone())
             }));
             match result {
                 Ok(Ok(())) => log_line("listener loop exited unexpectedly"),
                 Ok(Err(e)) => log_line(&format!("listener failed: {e}")),
                 Err(_) => log_line("listener panicked"),
             }
-            if shared.shutting_down.load(Ordering::Relaxed) {
+            if state.shared.shutting_down.load(Ordering::Relaxed) {
                 break;
             }
             sleep(Duration::from_millis(500));
@@ -811,7 +818,8 @@ pub fn spawn_listener(shared: Arc<AppShared>) {
     }
 }
 
-fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
+fn run_listener(state: Arc<ListenerState>) -> Result<(), String> {
+    let shared = state.shared.clone();
     let cfg = shared.capture_config.clone();
 
     unsafe {
@@ -858,12 +866,6 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
         TASKBAR_CREATED.store(taskbar_msg, Ordering::Relaxed);
         shared.listener_hwnd.store(winutil::hwnd_raw(hwnd), Ordering::Relaxed);
 
-        let state = Arc::new(ListenerState {
-            shared: shared.clone(),
-            hotkey_label: cfg.hotkey.clone(),
-        });
-        let _ = STATE.set(state);
-
         add_tray_icon(hwnd);
 
         let hk = cfg.hotkey();
@@ -879,7 +881,14 @@ fn run_listener(shared: Arc<AppShared>) -> Result<(), String> {
                 t.err_hotkey_register, cfg.hotkey, t.err_hotkey_hint
             );
             log_line(&text);
-            winutil::message_box_error("rustyclip", &text);
+            // Keep the listener message loop responsive even if the user does
+            // not dismiss the warning immediately.
+            if let Err(spawn_error) = std::thread::Builder::new()
+                .name("rustyclip-hotkey-warning".to_string())
+                .spawn(move || winutil::message_box_error("rustyclip", &text))
+            {
+                log_line(&format!("hotkey warning spawn failed: {spawn_error}"));
+            }
         }
 
         let mut msg = MSG::default();

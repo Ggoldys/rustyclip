@@ -41,5 +41,4 @@ eframe = { version = "=0.29.1", default-features = false, features = ["glow", "d
 opt-level = 3
 lto = "thin"
 codegen-units = 4
-panic = "abort"
 strip = true
