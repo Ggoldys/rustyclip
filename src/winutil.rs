@@ -10,7 +10,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST, MB_ICONERROR, MB_OK,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, MB_ICONERROR, MB_OK,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     WM_PAINT,
 };
@@ -245,7 +245,7 @@ pub fn show_ui_window(hwnd: HWND) {
                 SWP_NOSIZE | SWP_SHOWWINDOW,
             );
         } else {
-            let _ = ShowWindowAsync(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOW);
         }
         force_foreground(hwnd);
     }
