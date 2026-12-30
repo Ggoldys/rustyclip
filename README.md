@@ -32,7 +32,8 @@ SHA-256 checksums are attached as `SHA256SUMS.txt`.
 
 Put the exe in a permanent folder, run it (SmartScreen: “More info” →
 “Run anyway”), and press `Ctrl+Shift+V`. Settings (autostart, language RU/EN)
-open from the gear icon in the window.
+open from the gear icon in the window; the trash icon next to it clears the
+whole history after confirmation.
 
 ## rustyclip vs Windows clipboard (`Win+V`)
 

@@ -33,6 +33,12 @@ entries, autostart and two interface languages.
   window: a “Start with Windows” checkbox and a language switch `[RU] [EN]`.
   The language changes immediately (tabs, menus, entry types, time, errors,
   tray menu) and is saved to `config.toml`.
+- **Clear history.** The trash-can icon next to the gear removes all entries
+  (including pinned ones) after confirmation; the confirmation stays open until
+  Cancel, Clear or Esc. It also cleans image/thumbnail files and pending
+  captures; stale capture jobs are invalidated through the shared history epoch
+  so they cannot reappear in the history after clearing. A fading toast in the
+  bottom-right corner confirms “History cleared” briefly; errors stay longer.
 - **Tray.** Open history, pause/resume capture, autostart, open `config.toml`,
   quit. Left click shows/hides the history. Tooltip and menu are localized.
 - **Privacy.** Honors the `ExcludeClipboardContentFromMonitorProcessing` and
@@ -45,7 +51,8 @@ entries, autostart and two interface languages.
   and exits.
 - **One portable exe.** The release build links the CRT statically (no Visual
   C++ Redistributable needed) and embeds the icon and version info.
-  Requirements: Windows 10/11 x64 and working OpenGL drivers.
+  Requirements: Windows 10/11; x64/x86 builds require working OpenGL drivers
+  (`eframe/glow`), ARM64 builds use DirectX 12 via `wgpu` (`eframe/wgpu`).
 
 ## Comparison with Win+V
 
@@ -85,7 +92,8 @@ SHA-256 checksums are attached as `SHA256SUMS.txt`.
    “More info” → “Run anyway”.
 3. The app appears in the tray. Press `Ctrl+Shift+V` to open the history.
 4. Use the gear `⚙` in the top-right corner to enable “Start with Windows” and
-   pick the language `[RU]` / `[EN]`.
+   pick the language `[RU]` / `[EN]`; the trash-can icon next to it clears the
+   whole history after confirmation.
 
 Notes:
 
@@ -108,6 +116,7 @@ Notes:
 | Pin / unpin | `Ctrl+P` or the entry menu |
 | Delete an entry | `Ctrl+Del` or the entry menu |
 | Close the window | `Esc`, click outside the window, press the hotkey again |
+| Clear all history | trash icon next to the gear; confirm with “Clear” (`Cancel`/`Esc` keep filter, search and selection) |
 | Settings | gear `⚙` in the header; `Esc` goes back |
 | Search | type into the “Search history…” field |
 | Filters | click the All / Text / Images / Files / Pinned tabs |
@@ -158,14 +167,19 @@ Folder `%APPDATA%\rustyclip`:
 - `history.db` (+ `-wal`, `-shm`) — history (SQLite, WAL);
 - `images\` — full-size PNG images;
 - `thumbs\` — PNG thumbnails (up to 320×240);
-- `rustyclip.log` — errors only (hotkey, autostart, capture).
+- `capture_queue\` — temporary spill files for the bounded capture queue
+  (cleared at startup);
+- `rustyclip.log` — errors and diagnostics (hotkey, autostart, capture, listener).
 
-To reset the history, delete `history.db`, `images` and `thumbs` while the app
-is closed. The app sends no data over the network.
+To clear the history, use the trash-can icon next to the gear in the window
+(confirmation required; pinned entries are removed too; file-cleanup errors are
+logged). Manually deleting `history.db`, `images`, `thumbs` and `capture_queue`
+while the app is closed also works. The app sends no data over the network.
 
 ## Privacy
 
-- The clipboard is read only after a `WM_CLIPBOARDUPDATE` event.
+- The clipboard is snapshotted after a `WM_CLIPBOARDUPDATE` event; the clipboard
+  sequence number is checked immediately after opening and again after the read.
 - The marker formats `ExcludeClipboardContentFromMonitorProcessing` and
   `CanIncludeInClipboardHistory = 0` prevent an entry from being saved.
 - The source app is detected from the clipboard owner process (`GetClipboardOwner`
@@ -191,9 +205,11 @@ cargo build --release --locked --target i686-pc-windows-msvc     # Windows x86 (
 cargo build --release --locked --target aarch64-pc-windows-msvc  # Windows on ARM
 ```
 
-Outputs: `target\<target>\release\rustyclip.exe`
-(x64 ≈ 6 MB, x86 ≈ 5.8 MB, ARM64 ≈ 9 MB).
+Outputs: `target\<target>\release\rustyclip.exe`.
 
+- Release builds keep the default unwinding strategy (no `panic = "abort"`), so
+  the listener supervisor can catch a panic and recreate the listener window;
+  unwind tables make the binaries slightly larger.
 - x64 and x86 use `eframe/glow` (OpenGL); ARM64 builds with `eframe/wgpu`
   (DirectX 12) — the renderer is selected per architecture in `Cargo.toml`.
 - Static CRT linking is enabled in `.cargo/config.toml`
@@ -210,33 +226,48 @@ Outputs: `target\<target>\release\rustyclip.exe`
 cargo test
 ```
 
-14 unit tests (hotkey parsing, DIB decoder/encoder, hashing, i18n, time
-formatting, etc.). The real-clipboard integration test (text, image, files) is
-ignored by default because it modifies the system clipboard:
+53 tests pass; 8 are ignored by default:
+
+- live clipboard tests: text/image/files roundtrip, corrupt `CF_DIBV5` fallback
+  and failed image preparation;
+- `rapid_clipboard_copy_probe` (100×15 ms, 500×5 ms, 1000×1 ms);
+- `large_image_capture_probe` (10/50/100 MB DIB);
+- `capture_queue_profile` (2300×64 KB jobs, RAM/spool accounting);
+- large-history stress tests (20 000 rows in the store and UI row building/search).
+
+The live clipboard tests modify the real Windows clipboard; run them only with
+RustyClip stopped and your clipboard saved, preferably serialized:
 
 ```powershell
-cargo test -- --ignored
+cargo test -- --ignored --test-threads=1
 ```
 
-Debugging: `rustyclip.exe --dump` (in a debug build prints the history to the
-console) and `%APPDATA%\rustyclip\rustyclip.log`.
+`cargo test -- --ignored` runs all eight ignored tests, including the stress
+tests. Debugging: `rustyclip.exe --dump` prints the stored history (available in
+debug and release builds) and `%APPDATA%\rustyclip\rustyclip.log` contains
+errors.
 
 ## Architecture
 
 ```
 src/
   main.rs           entry point, single instance, window icon, --dump
-  shared.rs         cross-thread state (Core, event channels, flags)
+  shared.rs         cross-thread state: Core, capture queue/spool, history epoch,
+                    media lock, event/paste channels, flags
   config.rs         config.toml and hotkey parsing
-  paths.rs          folders under %APPDATA%\rustyclip
+  paths.rs          folders under %APPDATA%\rustyclip (including capture_queue)
   history.rs        item model, hashing, previews
   i18n.rs           RU/EN localization
-  store.rs          SQLite storage and Core logic (dedup, limits, pruning)
-  clipboard/win.rs  Win32 clipboard: text, DIB, HDROP, PNG read/write
-  platform.rs       hidden listener window, AddClipboardFormatListener,
-                    RegisterHotKey, tray, menu, autostart, capture worker
+  store.rs          SQLite storage and Core logic (dedup, limits, pruning,
+                    clear-history media cleanup)
+  clipboard/win.rs  Win32 clipboard: text, DIB, HDROP, PNG read/write,
+                    sequence check and DIB validation before snapshot
+  platform.rs       supervised listener (hotkey, tray, show), clipboard capture
+                    window (AddClipboardFormatListener), capture worker, paste
+                    preparation, autostart
   paste.rs          focus restore and SendInput Ctrl+V
-  app.rs            egui window: history, search, settings, previews
+  app.rs            egui window: history, search, settings, clear confirmation,
+                    toast, previews
   winutil.rs        Win32 helpers
 build.rs            Windows resources (icon, version)
 assets/             icon.ico, icon.png
@@ -252,29 +283,45 @@ Threads:
   loop stays on `ControlFlow::Poll` and spins a core at 100%. The search cursor
   does not blink, and clipboard capture does not request repaints while the
   window is hidden.
-- **listener** — hidden Win32 window: clipboard notifications, global hotkey,
-  tray icon. Events reach the UI through a channel.
-- **capture** — reads the clipboard after a change, decodes DIB to RGBA,
-  encodes PNG and a thumbnail, writes the entry to SQLite.
+- **listener** — supervised hidden Win32 window for the global hotkey, tray
+  icon and show requests; it does not read the clipboard. If its message loop
+  fails or panics, it is recreated after a 500 ms backoff; tray Quit stops the
+  supervisor.
+- **capture listener** — separate hidden Win32 window registered with
+  `AddClipboardFormatListener`. On `WM_CLIPBOARDUPDATE` it snapshots the
+  clipboard synchronously (sequence checks around the read; non-blocking timer
+  retries when the clipboard is busy) and pushes the raw snapshot into a bounded
+  queue (128 MB RAM / 256 MB disk spool).
+- **capture worker** — pops snapshots (spilling oldest queued jobs to
+  `capture_queue` when RAM is full), decodes DIB to RGBA, encodes PNG and a
+  thumbnail, and writes the entry to SQLite. A shared history epoch drops stale
+  jobs after clearing and a media lock serializes image writes/deletes.
+- **paste preparation** — image read, clipboard format preparation and writing
+  run on a worker thread, keeping the UI responsive for large images; the UI
+  then hides, restores focus and sends `Ctrl+V`.
 
-On paste, the entry is first written to the clipboard (owned by the hidden
-listener window, so the listener ignores that change), the window is hidden,
-then focus is returned to the target window and `Ctrl+V` is sent via
-`SendInput`.
+On paste, a background thread prepares the clipboard data (text/files, or
+`CF_DIBV5` + `CF_DIB` + `PNG` for images) and writes it to the clipboard. The
+clipboard owner is the listener window, so the capture listener recognizes the
+change as RustyClip's own and skips it. The UI then hides, restores focus to the
+target window and sends `Ctrl+V` via `SendInput`.
 
-Clipboard formats read: `CF_HDROP` → files, `CF_DIBV5` / `CF_DIB` → image
-(16/24/32 bpp, BI_RGB / BI_BITFIELDS, alpha), otherwise `CF_UNICODETEXT` →
-text. Written: `CF_UNICODETEXT`, `CF_HDROP` (`DROPFILES` with wide paths),
-`CF_DIBV5` + `CF_DIB` + registered `PNG` format.
+Clipboard formats read: `CF_HDROP` → files (paths only, not file contents),
+first structurally valid `CF_DIBV5` (or `CF_DIB` fallback) → image (16/24/32 bpp,
+BI_RGB / BI_BITFIELDS, alpha), otherwise `CF_UNICODETEXT` → text. Written:
+`CF_UNICODETEXT`, `CF_HDROP` (`DROPFILES` with wide paths), `CF_DIBV5` +
+`CF_DIB` + registered `PNG` format.
 
 ## Limitations and known issues
 
 - Windows 10/11: builds for x64, x86 (32-bit) and ARM64 are provided. The
   ARM64 build uses DirectX 12 (`wgpu`) and has not been tested on real ARM
   hardware yet.
-- Requires working OpenGL drivers (`eframe/glow`). It works on normal PCs with
-  graphics drivers; in RDP or a VM with a basic display adapter the window may
-  fail to create — the app exits and `rustyclip.log` contains `eframe failed`.
+- The x64 and x86 builds require working OpenGL drivers (`eframe/glow`). On
+  normal PCs with graphics drivers they work; in RDP or a VM with a basic
+  display adapter the window may fail to create — the app exits and
+  `rustyclip.log` contains `eframe failed`. The ARM64 build uses DirectX 12 via
+  `wgpu` (`eframe/wgpu`).
 - The exe is unsigned: SmartScreen may warn and antivirus software may flag it
   (global hotkey + clipboard monitoring + `SendInput`).
 - A global hotkey conflict with another app: change `hotkey` in `config.toml`.
