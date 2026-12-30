@@ -10,8 +10,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_TOPMOST, MB_ICONERROR, MB_OK,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_PAINT,
+    SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST, MB_ICONERROR, MB_OK,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_PAINT,
 };
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -137,7 +138,7 @@ pub fn hide_ui_window(hwnd: HWND) {
         return;
     }
     unsafe {
-        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
@@ -172,6 +173,23 @@ pub fn nudge_paint_later(hwnd: HWND) {
         });
     if let Err(e) = spawned {
         crate::platform::log_line(&format!("failed to start paint nudge thread: {e}"));
+    }
+}
+
+pub fn park_ui_window(hwnd: HWND, x: i32, y: i32) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 

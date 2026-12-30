@@ -307,6 +307,7 @@ impl RustyClipApp {
         self.armed = false;
         self.show_frames = 0;
         self.shared.ui_visible.store(true, Ordering::Relaxed);
+        crate::winutil::show_ui_window(self.shared.ui_window());
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
@@ -323,11 +324,10 @@ impl RustyClipApp {
         self.status_ok = false;
         self.status_shown_at = None;
         self.status_until = None;
-        // Park off-screen first: pending repaint timers must fire while the window
-        // is still paintable, otherwise eframe's event loop spins on ControlFlow::Poll.
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-            PARK_X, PARK_Y,
-        )));
+        // Park synchronously (not via a queued viewport command) so a quick
+        // Show event cannot be overridden by a delayed OuterPosition(PARK) after
+        // on_show() has already repositioned the window.
+        crate::winutil::park_ui_window(self.shared.ui_window(), PARK_X as i32, PARK_Y as i32);
         ctx.memory_mut(|m| m.stop_text_input());
         if restore_focus {
             crate::paste::restore_focus_soon(self.shared.target_hwnd.load(Ordering::Relaxed));
