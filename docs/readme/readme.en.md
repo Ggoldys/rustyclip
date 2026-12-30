@@ -208,8 +208,7 @@ cargo build --release --locked --target aarch64-pc-windows-msvc  # Windows on AR
 Outputs: `target\<target>\release\rustyclip.exe`.
 
 - Release builds keep the default unwinding strategy (no `panic = "abort"`), so
-  the listener supervisor can catch a panic and recreate the listener window;
-  unwind tables make the binaries slightly larger.
+  the listener supervisor can catch a panic and recreate the listener window.
 - x64 and x86 use `eframe/glow` (OpenGL); ARM64 builds with `eframe/wgpu`
   (DirectX 12) — the renderer is selected per architecture in `Cargo.toml`.
 - Static CRT linking is enabled in `.cargo/config.toml`
@@ -300,11 +299,8 @@ Threads:
   run on a worker thread, keeping the UI responsive for large images; the UI
   then hides, restores focus and sends `Ctrl+V`.
 
-On paste, a background thread prepares the clipboard data (text/files, or
-`CF_DIBV5` + `CF_DIB` + `PNG` for images) and writes it to the clipboard. The
-clipboard owner is the listener window, so the capture listener recognizes the
-change as RustyClip's own and skips it. The UI then hides, restores focus to the
-target window and sends `Ctrl+V` via `SendInput`.
+Writes made by rustyclip are owned by the listener window, so the capture
+listener recognizes them as its own and skips them.
 
 Clipboard formats read: `CF_HDROP` → files (paths only, not file contents),
 first structurally valid `CF_DIBV5` (or `CF_DIB` fallback) → image (16/24/32 bpp,
