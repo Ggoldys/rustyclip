@@ -1,6 +1,6 @@
 ﻿[package]
 name = "rustyclip"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 description = "A fast clipboard history manager for Windows, written in Rust"
 license = "MIT OR Apache-2.0"
