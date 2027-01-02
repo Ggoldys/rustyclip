@@ -155,6 +155,15 @@ pub fn message_box_error(title: &str, message: &str) {
     }
 }
 
+pub fn wake_ui_window(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_PAINT, WPARAM(0), LPARAM(0));
+    }
+}
+
 pub fn nudge_paint_later(hwnd: HWND) {
     let raw = hwnd_raw(hwnd);
     if raw == 0 {

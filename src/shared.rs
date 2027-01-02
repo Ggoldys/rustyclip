@@ -818,6 +818,7 @@ impl AppShared {
                 ctx.request_repaint();
             }
         }
+        crate::winutil::wake_ui_window(self.ui_window());
     }
 
     pub fn listener_hwnd(&self) -> HWND {
