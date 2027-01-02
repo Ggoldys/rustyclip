@@ -68,9 +68,22 @@ fn main() {
         eprintln!("rustyclip: cannot create data directory: {e}");
     }
 
-    if !platform::acquire_single_instance() {
-        platform::signal_existing_show();
-        return;
+    match platform::acquire_single_instance() {
+        Ok(true) => {}
+        Ok(false) => {
+            if !platform::signal_existing_show() {
+                let msg = "rustyclip is already running, but its listener window did not respond";
+                platform::log_line(msg);
+                winutil::message_box_error("rustyclip", msg);
+            }
+            return;
+        }
+        Err(e) => {
+            let msg = format!("cannot initialize single-instance guard: {e}");
+            platform::log_line(&msg);
+            winutil::message_box_error("rustyclip", &msg);
+            return;
+        }
     }
     if let Err(e) = paths.clear_spool() {
         platform::log_line(&format!("cannot clear capture spool: {e}"));

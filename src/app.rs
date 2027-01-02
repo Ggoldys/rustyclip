@@ -147,6 +147,7 @@ pub struct RustyClipApp {
     confirm_clear: bool,
     autostart: bool,
     armed: bool,
+    focus_since: Option<Instant>,
     show_frames: u32,
 }
 
@@ -188,6 +189,7 @@ impl RustyClipApp {
             confirm_clear: false,
             autostart: crate::platform::autostart_enabled(),
             armed: false,
+            focus_since: None,
             show_frames: 0,
         };
         app.ensure_rows();
@@ -305,7 +307,9 @@ impl RustyClipApp {
         self.focus_search = true;
         self.scroll_to_selected = true;
         self.armed = false;
+        self.focus_since = None;
         self.show_frames = 0;
+        self.shared.pending_show.store(false, Ordering::Release);
         self.shared.ui_visible.store(true, Ordering::Relaxed);
         crate::winutil::show_ui_window(self.shared.ui_window());
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -540,9 +544,20 @@ impl eframe::App for RustyClipApp {
             }
         }
         self.handle_events(ctx);
+        if self.shared.shutting_down.load(Ordering::Relaxed) {
+            ctx.request_repaint();
+            return;
+        }
         self.handle_paste_results(ctx);
         self.expire_overlays(ctx);
         if !self.shared.ui_visible.load(Ordering::Relaxed) {
+            // The listener shows the native window before the UI consumes Show.
+            // Never hide it while that Show is still pending, or the window
+            // flickers and can stay hidden if the redraw is delayed.
+            if self.shared.pending_show.load(Ordering::Acquire) {
+                ctx.request_repaint();
+                return;
+            }
             // Only hide the native window on a "settled" pass: if this pass began
             // with an outstanding repaint, egui has already queued one follow-up
             // repaint. Hiding earlier would leave eframe's loop spinning on
@@ -561,10 +576,22 @@ impl eframe::App for RustyClipApp {
 
         let focused = ctx.input(|i| i.viewport().focused);
         if focused == Some(true) {
-            self.armed = true;
-        } else if self.armed && focused == Some(false) {
-            self.hide(ctx, false);
-            return;
+            if !self.armed {
+                self.armed = true;
+                self.focus_since = Some(Instant::now());
+            }
+        } else if focused == Some(false) && self.armed {
+            let focused_for = self
+                .focus_since
+                .take()
+                .map(|at| at.elapsed())
+                .unwrap_or_default();
+            if focused_for < Duration::from_millis(250) {
+                self.armed = false;
+            } else {
+                self.hide(ctx, false);
+                return;
+            }
         }
 
         let visible_before = Self::filter_indices(&self.rows, &self.query, self.filter);

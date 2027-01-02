@@ -225,7 +225,7 @@ Outputs: `target\<target>\release\rustyclip.exe`.
 cargo test
 ```
 
-53 tests pass; 8 are ignored by default:
+54 tests pass; 8 are ignored by default:
 
 - live clipboard tests: text/image/files roundtrip, corrupt `CF_DIBV5` fallback
   and failed image preparation;
@@ -284,8 +284,9 @@ Threads:
   window is hidden.
 - **listener** — supervised hidden Win32 window for the global hotkey, tray
   icon and show requests; it does not read the clipboard. If its message loop
-  fails or panics, it is recreated after a 500 ms backoff; tray Quit stops the
-  supervisor.
+  fails or panics, it is recreated after a 500 ms backoff. Tray Quit, listener
+  `WM_CLOSE` and Windows session end stop the supervisor and ask the UI to
+  close; a 2 s watchdog forces process exit if the UI does not close.
 - **capture listener** — separate hidden Win32 window registered with
   `AddClipboardFormatListener`. On `WM_CLIPBOARDUPDATE` it snapshots the
   clipboard synchronously (sequence checks around the read; non-blocking timer

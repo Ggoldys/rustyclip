@@ -270,26 +270,28 @@ pub fn log_line(msg: &str) {
     eprintln!("rustyclip: {msg}");
 }
 
-pub fn acquire_single_instance() -> bool {
+pub fn acquire_single_instance() -> Result<bool, String> {
     unsafe {
         let name = winutil::to_wide("Local\\rustyclip-singleton");
         match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
-            Ok(_handle) => GetLastError() != ERROR_ALREADY_EXISTS,
-            Err(_) => true,
+            Ok(_handle) => Ok(GetLastError() != ERROR_ALREADY_EXISTS),
+            Err(e) => Err(format!("CreateMutexW: {e}")),
         }
     }
 }
 
-pub fn signal_existing_show() {
+pub fn signal_existing_show() -> bool {
     for _ in 0..60 {
         unsafe {
             if let Ok(hwnd) = FindWindowW(w!("RustyClipListenerWindow"), w!("rustyclip-listener")) {
-                let _ = PostMessageW(Some(hwnd), WM_SHOW_REQUEST, WPARAM(0), LPARAM(0));
-                return;
+                if PostMessageW(Some(hwnd), WM_SHOW_REQUEST, WPARAM(0), LPARAM(0)).is_ok() {
+                    return true;
+                }
             }
         }
         sleep(Duration::from_millis(50));
     }
+    false
 }
 
 fn report_spawn_failure(message: &str, error: &std::io::Error) {
@@ -802,13 +804,13 @@ pub fn spawn_listener(shared: Arc<AppShared>) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_listener(state.clone())
             }));
+            if state.shared.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
             match result {
                 Ok(Ok(())) => log_line("listener loop exited unexpectedly"),
                 Ok(Err(e)) => log_line(&format!("listener failed: {e}")),
                 Err(_) => log_line("listener panicked"),
-            }
-            if state.shared.shutting_down.load(Ordering::Relaxed) {
-                break;
             }
             sleep(Duration::from_millis(500));
         });
@@ -934,7 +936,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CLOSE => {
+            if let Some(st) = STATE.get() {
+                request_quit(st);
+            }
             let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                if let Some(st) = STATE.get() {
+                    request_quit(st);
+                }
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -984,6 +998,7 @@ fn toggle_show() {
         st.shared.send_event(UiEvent::Hide);
     } else {
         remember_target(st);
+        st.shared.pending_show.store(true, Ordering::Release);
         show_window_before_event(st);
         st.shared.send_event(UiEvent::Show);
     }
@@ -994,6 +1009,7 @@ fn show_request() {
     if !st.shared.ui_visible.load(Ordering::Relaxed) {
         remember_target(st);
     }
+    st.shared.pending_show.store(true, Ordering::Release);
     show_window_before_event(st);
     st.shared.send_event(UiEvent::Show);
 }
@@ -1137,13 +1153,39 @@ fn on_menu_command(hwnd: HWND, id: usize) {
             open_path(&st.shared.paths.config);
         }
         MENU_EXIT => {
-            st.shared.shutting_down.store(true, Ordering::Relaxed);
-            st.shared.send_event(UiEvent::Quit);
+            request_quit(st);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
         _ => {}
+    }
+}
+
+fn begin_quit(shared: &AppShared) -> bool {
+    if shared.shutting_down.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    shared.send_event(UiEvent::Quit);
+    true
+}
+
+fn spawn_quit_watchdog() {
+    if let Err(e) = std::thread::Builder::new()
+        .name("rustyclip-quit-watchdog".to_string())
+        .spawn(|| {
+            sleep(Duration::from_secs(2));
+            log_line("quit watchdog: UI did not exit in time, terminating process");
+            std::process::exit(0);
+        })
+    {
+        log_line(&format!("failed to start quit watchdog: {e}"));
+    }
+}
+
+fn request_quit(st: &ListenerState) {
+    if begin_quit(&st.shared) {
+        spawn_quit_watchdog();
     }
 }
 
@@ -1452,6 +1494,23 @@ mod capture_tests {
         assert!(!state.retry_ticket_valid(7, 3));
         assert!(state.retry_ticket_valid(8, 5));
         assert!(!state.retry_ticket_valid(8, 4));
+    }
+
+    #[test]
+    fn quit_signal_is_emitted_once() {
+        let paths = temp_paths("quit_signal");
+        let store = Store::open(&paths.db).unwrap();
+        let core = Core::new(store, Config::default(), Vec::new());
+        let (shared, events_rx, _paste_rx) = AppShared::new(paths.clone(), core, false);
+
+        assert!(begin_quit(&shared));
+        assert!(shared.shutting_down.load(Ordering::SeqCst));
+        assert!(matches!(events_rx.try_recv(), Ok(UiEvent::Quit)));
+
+        assert!(!begin_quit(&shared));
+        assert!(events_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&paths.root);
     }
 
     #[test]
