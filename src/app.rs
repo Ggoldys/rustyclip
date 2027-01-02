@@ -278,14 +278,7 @@ impl RustyClipApp {
                 UiEvent::Hide => self.hide(ctx, true),
                 UiEvent::Quit => {
                     self.shared.shutting_down.store(true, Ordering::Relaxed);
-                    let hwnd = self.shared.ui_window();
-                    if !crate::winutil::is_window_visible(hwnd) {
-                        // Close is processed on the next frame; a hidden window
-                        // would never receive the redraw that drives it.
-                        crate::winutil::show_parked_window(hwnd);
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
+                    std::process::exit(0);
                 }
             }
         }

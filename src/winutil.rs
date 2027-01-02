@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, MessageBoxW, PostMessageW,
     SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, MB_ICONERROR, MB_OK,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
     WM_PAINT,
 };
 
@@ -189,23 +189,6 @@ pub fn park_ui_window(hwnd: HWND, x: i32, y: i32) {
             0,
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    }
-}
-
-pub fn show_parked_window(hwnd: HWND) {
-    if hwnd.0.is_null() {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
         );
     }
 }

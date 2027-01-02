@@ -937,7 +937,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CLOSE => {
             if let Some(st) = STATE.get() {
-                request_quit(st);
+                request_quit(hwnd, st);
             }
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
@@ -946,7 +946,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 if let Some(st) = STATE.get() {
-                    request_quit(st);
+                    request_quit(hwnd, st);
                 }
             }
             LRESULT(0)
@@ -1153,7 +1153,7 @@ fn on_menu_command(hwnd: HWND, id: usize) {
             open_path(&st.shared.paths.config);
         }
         MENU_EXIT => {
-            request_quit(st);
+            request_quit(hwnd, st);
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
@@ -1183,7 +1183,13 @@ fn spawn_quit_watchdog() {
     }
 }
 
-fn request_quit(st: &ListenerState) {
+fn request_quit(hwnd: HWND, st: &ListenerState) {
+    if st.shared.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        remove_tray_icon(hwnd);
+    }
     if begin_quit(&st.shared) {
         spawn_quit_watchdog();
     }
